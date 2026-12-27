@@ -2,20 +2,27 @@
 void Terminal::overview() {
     title("PORTFOLIO / USD BASE", "组合总览",
           "现金股票 FIFO · 策略归属 · 历史汇率 · 日末资金流近似收益");
+    historySummary(content, false);
     get("/api/portfolio?" + query(), [this](const json &p) {
         stats(content, {{"净资产 · USD", p.value("nav", json(nullptr))},
                         {"经济盈亏 · USD", p.value("economic_pnl", json(nullptr))},
                         {"股票市值", p.value("market_value", json(nullptr))},
                         {"现金余额", p.value("cash_value", json(nullptr))}});
         auto b = panel(content, "组合表现");
-        chart(b, p.value("curve", json::array()), "return_index", "RETURN INDEX · BASE 100");
+        chart(b, p.at("curve"), "return_index", "RETURN INDEX · BASE 100", 1, true);
+        add(b, button("查看区间收益与历年回撤", [this] { render(10); }));
         b = panel(content, "策略持仓");
         std::vector<std::vector<std::string>> rows;
         for (auto &r : p["positions"])
-            rows.push_back({field(r, "symbol"), field(r, "strategy"), field(r, "quantity"),
-                            field(r, "cost_local"), field(r, "market_value_base"),
-                            field(r, "realized_base"), field(r, "unrealized_base")});
-        table(b, {"标的", "策略", "数量", "本币成本", "市值 · USD", "已实现盈亏", "未实现盈亏"},
+            rows.push_back({field(r, "symbol"), field(r, "account"), field(r, "strategy"),
+                            quantityText(r.at("quantity")), field(r, "currency"),
+                            field(r, "cost_local"), quantityText(r.at("average_cost_local")),
+                            quantityText(r.value("price", json(nullptr))), field(r, "quote_date"),
+                            field(r, "market_value_base"), field(r, "realized_base"),
+                            field(r, "unrealized_base")});
+        table(b,
+              {"标的", "账户", "策略", "数量", "币种", "FIFO 成本", "FIFO 均价", "报价", "报价日期",
+               "市值 · USD", "已实现盈亏", "未实现盈亏"},
               rows);
         auto note = panel(content, "核算质量");
         add(note,
@@ -39,16 +46,88 @@ void Terminal::research() {
         add(content, label("先在数据中心导入或注册研究标的。"));
         return;
     }
-    get(researchPath(), [this](const json &r) {
-        auto b = panel(content, field(r["instrument_info"], "name"));
-        keyValues(b, r["metrics"]);
-        b = panel(content, "原始日线 · 未复权");
+    auto body = box();
+    add(content, body);
+    get(researchPath(), [this, body](const json &r) {
+        auto &ins = r.at("instrument_info");
+        auto &m = r.at("metrics");
+        stats(body, {{"价格 · " + field(ins, "currency"), m.at("price")},
+                     {"市盈率", m.at("pe")},
+                     {"市净率", m.at("pb")},
+                     {"净利率", percent(m.at("net_margin"))}});
+        auto b = panel(body, field(ins, "name") + "  ·  " + field(ins, "sector") + "  /  " +
+                                 field(ins, "exchange"));
+        auto cap = m.at("market_cap");
+        auto capText = cap.is_number()
+                           ? text(cap.get<double>() / 1e6) + " 百万 " + field(ins, "currency")
+                           : "—";
+        add(b, label("报价日期  " + field(r.at("quote"), "date") + "     市值  " + capText +
+                         "     经营现金流扣除资本支出后收益率  " + percent(m.at("fcf_yield")),
+                     "muted"));
+        for (const auto &w : m.at("warnings"))
+            add(b, label(text(w)));
+        add(b, button("打开三大报表工作台", [this] { render(9); }));
+
+        b = panel(body, "原始日线 · 未复权");
         auto bars = r.value("bars", json::array());
         std::sort(bars.begin(), bars.end(), [](auto &a, auto &b) {
             return a.value("date", std::string()) < b.value("date", std::string());
         });
         chart(b, bars, "close", "DAILY CLOSE · " + field(r["instrument_info"], "currency"));
-        b = panel(content, "当前分析日期可用的财务事实");
+        auto series = r.value("annual_series", json::array());
+        if (!series.empty()) {
+            b = panel(body, "年度财报比较");
+            auto metric = gtk_combo_box_text_new();
+            int current = 0;
+            const std::map<std::string, std::string> captions = {
+                {"revenue", "营业收入"},
+                {"net_income", "净利润"},
+                {"operating_cashflow", "经营现金流"},
+                {"eps_diluted", "稀释每股收益"},
+                {"capex", "资本支出"},
+                {"operating_income", "营业利润"},
+                {"gross_profit", "毛利润"}};
+            for (size_t i = 0; i < series.size(); ++i) {
+                auto key = field(series[i], "concept"), unit = field(series[i], "unit");
+                auto name = captions.contains(key) ? captions.at(key) : key;
+                gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(metric),
+                                               (name + "  /  " + unit).c_str());
+                if (key == "revenue" && unit == field(ins, "currency"))
+                    current = static_cast<int>(i);
+            }
+            form(b, {{"年度指标", metric}});
+            add(b, label("按分析日期筛选披露记录。同一报告期和单位采用当时最新披露值，保留原始数值"
+                         "及申报编号。",
+                         "muted"));
+            auto plot = box();
+            add(b, plot);
+            on(metric, "changed", [metric, plot, series] {
+                auto i = gtk_combo_box_get_active(GTK_COMBO_BOX(metric));
+                if (i < 0 || static_cast<size_t>(i) >= series.size())
+                    return;
+                clear(plot);
+                const auto &item = series.at(i), &points = item.at("values");
+                double divisor = 1;
+                for (const auto &point : points)
+                    if (std::abs(plotNumber(point.at("value"))) >= 1e7)
+                        divisor = 1e6;
+                chart(plot, points, "value",
+                      field(item, "concept") + "  /  " + field(item, "unit") +
+                          (divisor > 1 ? "  (millions)" : ""),
+                      divisor);
+                std::vector<std::vector<std::string>> values;
+                for (auto it = points.rbegin(); it != points.rend(); ++it) {
+                    const auto &f = *it;
+                    values.push_back({field(f, "period_start"), field(f, "period_end"),
+                                      quantityText(f.at("value")), field(f, "filed"),
+                                      field(f, "accession")});
+                }
+                table(plot, {"起始日期", "报告期末", "原值", "披露日期", "申报编号"}, values, 155);
+                gtk_widget_show_all(plot);
+            });
+            gtk_combo_box_set_active(GTK_COMBO_BOX(metric), current);
+        }
+        b = panel(body, "当前分析日期可用的财务事实");
         auto facts = r.value("selected", json::array());
         std::vector<std::vector<std::string>> rows;
         for (auto &f : facts)
@@ -65,7 +144,7 @@ void Terminal::research() {
                     (field(facts[i], "source_url") + "\nAccession: " + field(facts[i], "accession"))
                         .c_str());
         });
-        b = panel(content, "财务披露历史 · 包含季度与重述");
+        b = panel(body, "财务披露历史 · 包含季度与重述");
         rows.clear();
         for (auto &f : r.value("history", json::array()))
             rows.push_back({field(f, "concept"), field(f, "value"), field(f, "unit"),
@@ -73,16 +152,23 @@ void Terminal::research() {
                             field(f, "source")});
         table(b, {"项目", "值", "单位", "期间类型", "报告期", "披露日期", "来源"}, rows, 240);
     });
-    auto peerPanel = panel(content, "同业比较 · 同一分析日期");
-    get("/api/peers?" + query(), [peerPanel](const json &rows) {
+    std::string sector;
+    for (const auto &item : instruments)
+        if (item.at("id") == selected)
+            sector = field(item, "sector");
+    auto peerPanel = panel(content, "同行业比较 · " + sector + " · " + value(dateBox));
+    get("/api/peers?" + query(), [peerPanel, sector](const json &rows) {
         std::vector<std::vector<std::string>> cells;
         for (auto &p : rows) {
-            auto i = p["instrument"], m = p["metrics"];
+            const auto &i = p.at("instrument"), &m = p.at("metrics");
+            if (field(i, "sector") != sector)
+                continue;
             cells.push_back({field(i, "symbol"), field(i, "currency"), field(m, "pe"),
-                             field(m, "pb"), field(m, "fcf_yield"), field(m, "net_margin")});
+                             field(m, "pb"), percent(m.at("fcf_yield")),
+                             percent(m.at("net_margin"))});
         }
         table(peerPanel, {"标的", "币种", "市盈率", "市净率", "现金流收益率", "净利率"}, cells,
-              170);
+              140);
     });
 }
 void Terminal::valuation() {
@@ -127,43 +213,24 @@ void Terminal::valuation() {
     };
     auto calculate = [=, this] {
         auto a = assumptions();
-        request(
-            [a](LocalApi &api) {
-                json out = {{"base", api.post("/api/dcf", a)}, {"rows", json::array()}};
-                double w = a["wacc"], g = a["terminal_growth"];
-                for (double dw : {-0.01, 0.0, 0.01}) {
-                    json row = json::array({(w + dw) * 100});
-                    for (double dg : {-0.005, 0.0, 0.005}) {
-                        if (w + dw <= 0 || w + dw <= g + dg) {
-                            row.push_back(nullptr);
-                            continue;
-                        }
-                        auto v = a;
-                        v["wacc"] = w + dw;
-                        v["terminal_growth"] = g + dg;
-                        row.push_back(api.post("/api/dcf", v)["per_share"]);
-                    }
-                    out["rows"].push_back(row);
-                }
-                out["growth"] = g * 100;
-                return out;
-            },
-            [=, this](const json &out) {
-                auto r = out["base"];
-                clear(result);
-                stats(result, {{"每股价值 · " + field(r, "currency"), r["per_share"]},
-                               {"企业价值", r["enterprise_value"]},
-                               {"股权价值", r["equity_value"]},
-                               {"终值占比", r["terminal_share"]}});
-                add(result, label("敏感性 · 每股价值（无效假设显示为空）", "section-title"));
-                double g = out["growth"];
-                std::vector<std::vector<std::string>> rows;
-                for (auto &row : out["rows"])
-                    rows.push_back({text(row[0]) + "%", text(row[1]), text(row[2]), text(row[3])});
-                table(result,
-                      {"WACC / 永续增长", text(g - .5) + "%", text(g) + "%", text(g + .5) + "%"},
-                      rows, 150);
-            });
+        post("/api/dcf/sensitivity", a, [=, this](const json &out) {
+            auto r = out["base"];
+            clear(result);
+            stats(result, {{"每股价值 · " + field(r, "currency"), r["per_share"]},
+                           {"企业价值", r["enterprise_value"]},
+                           {"股权价值", r["equity_value"]},
+                           {"终值占比", percent(r["terminal_share"])}});
+            add(result, label("敏感性 · 每股价值（无效假设显示为空）", "section-title"));
+            const auto &g = out.at("growth");
+            std::vector<std::vector<std::string>> rows;
+            for (const auto &row : out.at("rows")) {
+                const auto &prices = row.at("per_share");
+                rows.push_back({percent(row.at("wacc")), text(prices.at(0)), text(prices.at(1)),
+                                text(prices.at(2))});
+            }
+            table(result, {"WACC / 永续增长", percent(g.at(0)), percent(g.at(1)), percent(g.at(2))},
+                  rows, 150);
+        });
     };
     add(b, button("计算估值与敏感性", calculate));
     if (testMode)
@@ -216,17 +283,47 @@ void Terminal::risk() {
             table(b, {"类别", "股票市值 · USD"}, rows, 150);
         }
         auto b = panel(content, "策略核算");
-        auto strategies = p.value("strategies", json::array());
-        if (strategies.is_object())
-            keyValues(b, strategies);
-        else if (strategies.is_array()) {
-            std::vector<std::vector<std::string>> rows;
-            for (auto &r : strategies)
-                rows.push_back({field(r, "name"), field(r, "realized_base"),
-                                field(r, "unrealized_base"), field(r, "market_value_base")});
-            table(b, {"策略", "已实现盈亏", "未实现盈亏", "市值"}, rows);
+        std::vector<std::vector<std::string>> rows;
+        for (auto &r : p.at("strategies"))
+            rows.push_back({field(r, "name"), field(r, "realized_base"),
+                            field(r, "unrealized_base"), field(r, "income_base"),
+                            field(r, "pnl_base"), field(r, "market_value_base"),
+                            r.at("complete") == true ? "齐全" : "缺数据"});
+        table(b, {"策略", "已实现盈亏", "未实现盈亏", "收入", "总盈亏", "市值 · USD", "估值数据"},
+              rows);
+        add(b, label("近似收益指数最大回撤  " + percent(p.value("max_drawdown", json(nullptr)))));
+        b = panel(content, "券商快照对账 · " + field(p, "as_of"));
+        rows.clear();
+        int mismatches = 0;
+        for (const auto &r : p.at("reconciliation")) {
+            for (bool cash : {true, false}) {
+                const char *key = cash ? "cash_difference" : "quantity_difference";
+                if (!r.contains(key))
+                    continue;
+                bool mismatch = cash ? std::abs(r.at(key).get<double>()) >= .005 : r.at(key) != 0;
+                mismatches += mismatch;
+                rows.push_back({field(r, "account"), cash ? "现金" : "持仓",
+                                field(r, cash ? "currency" : "instrument"),
+                                quantityText(r.at(cash ? "cash" : "quantity")),
+                                quantityText(r.at(key)),
+                                mismatch         ? "待核对"
+                                : r.at(key) != 0 ? "舍入内"
+                                                 : "一致"});
+            }
+            if (r.contains("cost_difference")) {
+                bool different = std::abs(r.at("cost_difference").get<double>()) >= .005;
+                rows.push_back({field(r, "account"), "FIFO 成本", field(r, "symbol"),
+                                field(r, "cost_basis"), quantityText(r.at("cost_difference")),
+                                different ? "核对批次" : "舍入内"});
+                mismatches += different;
+            }
         }
-        add(b, label("近似收益指数最大回撤：" + field(p, "max_drawdown")));
+        if (rows.empty())
+            add(b, label("当日没有券商快照，请导入同日现金或持仓对账数据。", "muted"));
+        else {
+            add(b, label("账本减券商快照 · " + std::to_string(mismatches) + " 项待核对", "muted"));
+            table(b, {"账户", "项目", "币种 / 标的", "券商值", "差额", "结果"}, rows, 175);
+        }
     });
 }
 void Terminal::news() {
@@ -284,46 +381,68 @@ void Terminal::news() {
         });
     }
 }
-void Terminal::gatewayCheck(GtkWidget *line, GtkWidget *prepare, GtkWidget *) {
+void Terminal::gatewayCheck(GtkWidget *line, GtkWidget *prepare, GtkWidget *searchPanel) {
     if (brokerBusy)
         return;
     brokerBusy = true;
-    request([](LocalApi &a) { return a.post("/api/ibkr/connection"); },
-            [=, this](const json &r) {
-                brokerBusy = false;
-                bool ready = r.value("market_ready", r.value("authenticated", false));
-                std::string msg;
-                if (r.value("competing", false))
-                    msg = "检测到竞争行情会话，请核对其他设备或 TWS。";
-                else if (r.value("initializing", false))
-                    msg = "账户已登录，行情正在初始化并检查账户握手；请等待就绪。";
-                else if (ready) {
-                    msg = "登录成功：行情会话已认证，可以搜索标的并准备行情。";
-                    stopMonitor();
-                } else if (r.contains("sso_valid") && r["sso_valid"] == true)
-                    msg = "账户登录成功；行情未认证。可点击“连接行情会话（不抢占）”。";
-                else if (r.contains("sso_valid") && r["sso_valid"] == false)
-                    msg = "账户登录尚未确认，请完成官方授权和双重验证。";
-                else
-                    msg = "状态未知：" + r.value("sso_error", std::string("账户验证暂未返回结果"));
-                msg += "\n检测时间：" + epochText(r.value("checked_at_ms", json(nullptr))) +
-                       "；账户验证时间：" + epochText(r.value("sso_checked_at_ms", json(nullptr))) +
-                       "（最多每60秒验证）";
-                gtk_label_set_text(GTK_LABEL(line), msg.c_str());
-                gtk_widget_set_sensitive(prepare, ready);
-            },
-            [=, this](const std::string &e) {
-                brokerBusy = false;
-                gtk_label_set_text(GTK_LABEL(line), ("检测失败：" + e).c_str());
-                gtk_widget_set_sensitive(prepare, false);
-            });
+    const auto check = ++loginCheck;
+    request(
+        [](LocalApi &a) { return a.post("/api/ibkr/connection"); },
+        [=, this](const json &r) {
+            if (check != loginCheck)
+                return;
+            brokerBusy = false;
+            bool ready = r.value("market_ready", false);
+            if (testMode && !ready)
+                testFailed = true;
+            std::string msg;
+            if (r.value("login_required", false))
+                msg = "网关尚未登录或登录已过期（401）。请点击「IBKR 官方授权」并完成双重验证。";
+            else if (r.value("competing", false)) {
+                msg = "检测到竞争行情会话，请核对其他设备或 TWS。";
+                stopMonitor();
+            } else if (r.value("initializing", false))
+                msg = "行情正在初始化，等待网关确认连接和可用账户。";
+            else if (ready) {
+                msg = "登录成功：行情会话已认证，可以搜索标的并准备行情。";
+                stopMonitor();
+            } else if (r.value("authenticated", false))
+                msg = r.value("connected", false) ? "认证已通过，账户列表尚未确认，请稍后重新检测。"
+                                                  : "已认证，行情连接已断开，请重新连接。";
+            else if (r.contains("sso_valid") && r["sso_valid"] == true)
+                msg = "账户登录成功；行情未认证。可点击“连接行情会话（不抢占）”。";
+            else if (r.contains("sso_valid") && r["sso_valid"] == false)
+                msg = "账户登录尚未确认，请完成官方授权和双重验证。";
+            else
+                msg = "状态未知，" + (r.value("sso_error", std::string()).empty()
+                                          ? std::string("账户验证暂未返回结果，请稍后重新检测。")
+                                          : field(r, "sso_error"));
+            msg += "\n检测时间：" + epochText(r.value("checked_at_ms", json(nullptr))) +
+                   "；账户验证时间：" + epochText(r.value("sso_checked_at_ms", json(nullptr))) +
+                   "（最多每60秒验证）";
+            gtk_label_set_text(GTK_LABEL(line), msg.c_str());
+            gtk_widget_set_sensitive(prepare, ready);
+            gtk_widget_set_sensitive(searchPanel, ready);
+        },
+        [=, this](const std::string &e) {
+            if (check != loginCheck)
+                return;
+            brokerBusy = false;
+            gtk_widget_set_sensitive(searchPanel, false);
+            gtk_label_set_text(GTK_LABEL(line), ("检测失败：" + e).c_str());
+            gtk_widget_set_sensitive(prepare, false);
+        },
+        false, false, true);
 }
 void Terminal::data() {
     title("DATA / DEVICE-LOCAL CONNECTIVITY", "数据中心",
           "本机网关独立配置 · 导入导出 · SEC 财报 · 真实市场数据");
+    historyImport(content);
     auto b = panel(content, "IBKR 网关连接");
     auto line = label("正在检测本机连接…", "connection");
     auto actions = box(true);
+    auto searchPanel = panel(content, "全球标的搜索 · 只读预览");
+    gtk_widget_set_sensitive(searchPanel, false);
     auto results = box();
     auto prepare = button("准备行情", [=, this] {
         post("/api/ibkr/prepare", json::object(), [line](const json &) {
@@ -336,9 +455,9 @@ void Terminal::data() {
         deadline = g_get_monotonic_time() + 180000000;
         struct Monitor {
             Terminal *t;
-            GtkWidget *line, *prepare, *results;
+            GtkWidget *line, *prepare, *searchPanel;
         };
-        auto context = new Monitor{this, line, prepare, results};
+        auto context = new Monitor{this, line, prepare, searchPanel};
         monitor = g_timeout_add_seconds_full(
             G_PRIORITY_DEFAULT, 5,
             +[](gpointer p) -> gboolean {
@@ -349,11 +468,15 @@ void Terminal::data() {
                 if (g_get_monotonic_time() >= t->deadline) {
                     gtk_label_set_text(GTK_LABEL(m->line),
                                        "等待确认超时，不能据此判断登录失败。请手动重新检测。");
+                    ++t->loginCheck;
+                    t->brokerBusy = false;
+                    gtk_widget_set_sensitive(m->searchPanel, false);
+                    gtk_widget_set_sensitive(m->prepare, false);
                     t->monitor = 0;
                     t->deadline = 0;
                     return G_SOURCE_REMOVE;
                 }
-                t->gatewayCheck(m->line, m->prepare, m->results);
+                t->gatewayCheck(m->line, m->prepare, m->searchPanel);
                 return G_SOURCE_CONTINUE;
             },
             context, +[](gpointer p) { delete static_cast<Monitor *>(p); });
@@ -372,8 +495,10 @@ void Terminal::data() {
         add(b, ca);
         add(b, button("保存本机连接设置", [=, this] {
                 stopMonitor();
+                ++brokerQuery;
                 revision++;
-                brokerBusy = false;
+                gtk_widget_set_sensitive(searchPanel, false);
+                gtk_widget_set_sensitive(prepare, false);
                 contract.clear();
                 clear(results);
                 auto buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ca));
@@ -385,9 +510,8 @@ void Terminal::data() {
                 post("/api/ibkr/settings",
                      {{"port", static_cast<int>(numeric(port))}, {"ca_pem", pem}},
                      [=, this](const json &) {
-                         gtk_label_set_text(GTK_LABEL(line),
-                                            "连接设置已保存，请重新检测登录状态。");
-                         gtk_widget_set_sensitive(prepare, false);
+                         render(5);
+                         footer("本机网关设置已更新");
                      });
             }));
         if (s.contains("login_url") && s["login_url"].is_string()) {
@@ -395,8 +519,10 @@ void Terminal::data() {
             add(actions, button("IBKR 官方授权（外部）", [=, this] {
                     try {
                         uri(url);
+                        gtk_widget_set_sensitive(prepare, false);
+                        gtk_widget_set_sensitive(searchPanel, false);
                         watch();
-                        gatewayCheck(line, prepare, results);
+                        gatewayCheck(line, prepare, searchPanel);
                     } catch (const std::exception &e) {
                         footer(e.what());
                     }
@@ -404,26 +530,31 @@ void Terminal::data() {
         } else
             add(actions, label("隔离环境：禁止打开真实授权页面"));
         add(b, actions);
-        add(actions, button("检测状态", [=, this] { gatewayCheck(line, prepare, results); }));
+        add(actions, button("检测状态", [=, this] { gatewayCheck(line, prepare, searchPanel); }));
         add(actions, button("连接行情（不抢占）", [=, this] {
+                stopMonitor();
+                gtk_widget_set_sensitive(searchPanel, false);
+                gtk_widget_set_sensitive(prepare, false);
+                gtk_label_set_text(GTK_LABEL(line), "正在连接行情并确认账户…");
                 request([](LocalApi &a) { return a.post("/api/ibkr/connect-market"); },
                         [=, this](const json &) {
                             watch();
-                            gatewayCheck(line, prepare, results);
+                            gatewayCheck(line, prepare, searchPanel);
                         },
                         [line](const std::string &e) {
                             gtk_label_set_text(GTK_LABEL(line), e.c_str());
-                        });
+                        },
+                        false, false, true);
             }));
         add(actions, prepare);
         add(actions, button("登出", [=, this] {
                 stopMonitor();
+                ++brokerQuery;
                 revision++;
-                brokerBusy = false;
-                contract.clear();
-                brokerAccounts = json::array();
-                clear(results);
+                gtk_widget_set_sensitive(searchPanel, false);
                 gtk_widget_set_sensitive(prepare, false);
+                contract.clear();
+                clear(results);
                 request(
                     [](LocalApi &a) { return a.post("/api/ibkr/logout"); },
                     [line](const json &) {
@@ -433,18 +564,23 @@ void Terminal::data() {
                         gtk_label_set_text(GTK_LABEL(line),
                                            ("本地查询已清除，但远端退出尚未确认：" + e).c_str());
                     },
-                    false, true);
+                    false, true, true);
             }));
         add(b, line);
-        gatewayCheck(line, prepare, results);
+        if (s.value("configured", false))
+            gatewayCheck(line, prepare, searchPanel);
+        else
+            gtk_label_set_text(GTK_LABEL(line), "请先保存本机网关设置，启动网关后再授权。");
     });
-    auto searchPanel = panel(content, "全球标的搜索 · 只读预览");
     auto term = entry("IBM"), by = combo({{"symbol", "证券代码"}, {"name", "公司名称"}});
     form(searchPanel, {{"搜索内容", term}, {"搜索方式", by}});
     add(searchPanel, button("搜索 IBKR 标的", [=, this] {
+            auto search = ++brokerQuery;
+            clear(results);
             post("/api/ibkr/search", {{"query", value(term)}, {"by_name", chosen(by) == "name"}},
                  [=, this](const json &rows) {
-                     clear(results);
+                     if (search != brokerQuery)
+                         return;
                      std::vector<std::vector<std::string>> cells;
                      for (auto &r : rows)
                          cells.push_back({field(r, "conid"), field(r, "symbol"),
@@ -452,23 +588,41 @@ void Terminal::data() {
                      auto view = table(results, {"合约 ID", "代码", "名称", "市场"}, cells);
                      add(results,
                          label("双击合约行获取详情。此查询不会写入持仓或价格账本。", "muted"));
+                     auto details = box();
+                     add(results, details);
                      activateRow(view, [=, this](int i) {
                          if (i < 0 || static_cast<size_t>(i) >= rows.size())
                              return;
+                         auto lookup = ++brokerQuery;
+                         clear(details);
                          contract = rows[i]["conid"].get<std::string>();
                          auto selectedConid = contract;
                          post("/api/ibkr/detail", {{"conid", selectedConid}},
                               [=, this](const json &r) {
-                                  auto detail = panel(results, "已选合约");
+                                  if (lookup != brokerQuery)
+                                      return;
+                                  auto detail = panel(details, "已选合约");
                                   keyValues(detail, r);
                                   auto dataBox = box();
                                   add(detail, dataBox);
                                   add(detail, button("获取快照", [=, this] {
+                                          auto requestId = ++brokerQuery;
+                                          clear(dataBox);
                                           post("/api/ibkr/snapshot", {{"conid", selectedConid}},
-                                               [=](const json &s) {
+                                               [=, this](const json &s) {
+                                                   if (requestId != brokerQuery)
+                                                       return;
                                                    clear(dataBox);
-                                                   add(dataBox, label("行情可用性：" +
-                                                                      field(s, "availability")));
+                                                   if (s.value("pending", false))
+                                                       add(dataBox,
+                                                           label("尚未收到有效字段，请等待预热后重"
+                                                                 "试，或核对行情权限。",
+                                                                 "muted"));
+                                                   add(dataBox,
+                                                       label("行情可用性：" +
+                                                             field(s, "availability") + " · " +
+                                                             epochText(s.value("updated_ms",
+                                                                               json(nullptr)))));
                                                    std::vector<std::vector<std::string>> rows;
                                                    for (auto &v : s["fields"])
                                                        rows.push_back(
@@ -477,20 +631,24 @@ void Terminal::data() {
                                                });
                                       }));
                                   add(detail, button("获取近月日线", [=, this] {
+                                          auto requestId = ++brokerQuery;
+                                          clear(dataBox);
                                           post("/api/ibkr/history", {{"conid", selectedConid}},
-                                               [=](const json &s) {
+                                               [=, this](const json &s) {
+                                                   if (requestId != brokerQuery)
+                                                       return;
                                                    clear(dataBox);
                                                    auto bars = s.value("bars", json::array());
                                                    chart(dataBox, bars, "c", "IBKR DAILY PREVIEW");
                                                    std::vector<std::vector<std::string>> rows;
                                                    for (auto &v : bars)
-                                                       rows.push_back({field(v, "timestamp"),
+                                                       rows.push_back({epochText(v.at("timestamp")),
                                                                        field(v, "o"), field(v, "h"),
                                                                        field(v, "l"), field(v, "c"),
                                                                        field(v, "v")});
                                                    table(dataBox,
-                                                         {"时间戳", "开盘", "最高", "最低", "收盘",
-                                                          "成交量"},
+                                                         {"时间 · UTC", "开盘", "最高", "最低",
+                                                          "收盘", "成交量"},
                                                          rows);
                                                });
                                       }));
@@ -501,14 +659,13 @@ void Terminal::data() {
     add(searchPanel, results);
     auto registration = panel(content, "注册现金股票研究标的");
     auto identifier = entry(""), symbol = entry(""), company = entry(""), exchange = entry("XNYS"),
-         country = entry("USA"), sector = entry("Technology"), currency = entry("USD"),
-         sec = entry("");
+         country = entry("US"), sector = entry(""), currency = entry("USD"), sec = entry("");
     form(registration, {{"内部标识（唯一）", identifier},
                         {"证券代码", symbol},
                         {"公司名称", company},
                         {"交易所", exchange},
                         {"国家/地区", country},
-                        {"行业", sector},
+                        {"行业（必填）", sector},
                         {"币种", currency},
                         {"SEC CIK（可选）", sec}});
     add(registration, button("注册研究标的", [=, this] {
@@ -519,12 +676,13 @@ void Terminal::data() {
             if (!value(sec).empty())
                 i["sec_cik"] = value(sec);
             post("/api/import", {{"instruments", json::array({i})}},
-                 [this](const json &) { reloadInstruments(); });
+                 [this, id = value(identifier)](const json &) { reloadInstruments(id); });
         }));
     add(registration, button("刷新研究标的列表", [this] { reloadInstruments(); }));
     auto io = panel(content, "导入与导出");
-    auto format = combo(
-        {{"normalized", "标准 JSON"}, {"flex", "IBKR Flex XML"}, {"sec", "SEC CompanyFacts JSON"}});
+    auto format = combo({{"normalized", "标准 JSON"},
+                         {"flex", "旧版 Flex XML · 仅股票"},
+                         {"sec", "SEC CompanyFacts JSON"}});
     form(io, {{"文件格式", format}});
     add(io, button("选择文件并导入", [=, this] {
             auto path = chooseFile(false, "导入本地研究数据");
@@ -533,12 +691,16 @@ void Terminal::data() {
             auto kind = chosen(format), instrument = selected;
             request(
                 [path, kind, instrument](LocalApi &a) {
-                    std::ifstream f(path, std::ios::binary);
+                    std::ifstream f(path, std::ios::binary | std::ios::ate);
                     if (!f)
                         throw std::runtime_error("无法打开导入文件");
-                    std::string body((std::istreambuf_iterator<char>(f)), {});
-                    if (body.size() > 32 * 1024 * 1024)
-                        throw std::runtime_error("导入文件超过32MB");
+                    auto size = f.tellg();
+                    if (size <= 0 || size > 32 * 1024 * 1024)
+                        throw std::runtime_error("导入文件为空、不可读或超过 32 MiB");
+                    std::string body(static_cast<size_t>(size), '\0');
+                    f.seekg(0);
+                    if (!f.read(body.data(), size) || f.peek() != std::char_traits<char>::eof())
+                        throw std::runtime_error("读取失败或文件在导入期间发生变化。");
                     auto endpoint = kind == "flex"  ? "/api/import/flex"
                                     : kind == "sec" ? "/api/import/sec?instrument=" +
                                                           LocalApi::encode(instrument)
@@ -560,29 +722,47 @@ void Terminal::data() {
             request(
                 [path](LocalApi &a) {
                     auto r = a.get("/api/export");
-                    std::ofstream f(path);
-                    if (!f)
-                        throw std::runtime_error("无法写入导出文件");
-                    if (chmod(path.c_str(), 0600) != 0)
-                        throw std::runtime_error("无法保护备份文件权限");
-                    f << r.dump(2);
-                    f.flush();
-                    if (!f)
-                        throw std::runtime_error("导出写入失败");
+                    auto data = r.dump();
+                    auto tmp = path + ".XXXXXX";
+                    int fd = g_mkstemp_full(tmp.data(), O_WRONLY | O_CLOEXEC, 0600);
+                    if (fd < 0)
+                        throw std::runtime_error("无法创建本地备份临时文件");
+                    size_t offset = 0;
+                    while (offset < data.size()) {
+                        auto count = ::write(fd, data.data() + offset, data.size() - offset);
+                        if (count < 0 && errno == EINTR)
+                            continue;
+                        if (count <= 0)
+                            break;
+                        offset += static_cast<size_t>(count);
+                    }
+                    bool ok = offset == data.size() && ::fsync(fd) == 0;
+                    if (::close(fd) != 0 || !ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+                        ::unlink(tmp.c_str());
+                        throw std::runtime_error("导出未完成，请检查权限及可用空间。");
+                    }
                     return json::object();
                 },
                 [this](const json &) { footer("本地工作区备份已保存"); }, {}, true, true);
         }));
     auto sources = panel(content, "免费财报与日线");
     auto cik = entry("");
-    for (auto &i : instruments)
-        if (i["id"] == selected)
-            gtk_entry_set_text(GTK_ENTRY(cik), i.value("sec_cik", std::string()).c_str());
+    registrationCIK = cik;
+    syncRegistration();
     form(sources, {{"当前标的 SEC CIK", cik}});
     add(sources, button("抓取 SEC 财报", [=, this] {
             post("/api/sec/fetch", {{"instrument", selected}, {"cik", value(cik)}},
                  [this](const json &r) { footer("SEC 财报已导入：" + field(r, "inserted")); });
         }));
+    add(sources, button("从本机 SEC 存档补齐财报", [this] {
+            auto id = selected;
+            post("/api/sec/reindex", {{"instrument", id}, {"apply", true}},
+                 [this, id](const json &r) {
+                     footer(id + "  ·  本机 SEC 存档 " + field(r, "documents") + " 份  ·  新增 " +
+                            field(r, "inserted") + " 条财务事实");
+                 });
+        }));
+    add(sources, label("补齐仅使用已保存的同一 CIK 文件，保留原始披露和已导入记录。", "muted"));
     add(sources, button("获取公开日线", [this] {
             post("/api/market/daily", {{"instrument", selected}},
                  [this](const json &r) { footer("日线已导入：" + field(r, "inserted")); });
@@ -603,13 +783,7 @@ json Terminal::hedgeInputs(GtkWidget *ccy, GtkWidget *shock, GtkWidget *vol, Gtk
             cells.emplace_back(p ? p : "");
             g_free(p);
         }
-        auto num = [&](int i) {
-            size_t used = 0;
-            double n = std::stod(cells[i], &used);
-            if (used != cells[i].size() || !std::isfinite(n))
-                throw std::runtime_error("假设持仓数值无效，请使用小数点：" + cells[i]);
-            return n;
-        };
+        auto num = [&](int i) { return inputNumber(cells.at(i)); };
         json p = {{"id", cells[0]}, {"type", cells[1]},   {"underlying", cells[2]},
                   {"spot", num(3)}, {"quantity", num(4)}, {"multiplier", num(5)}};
         if (cells[1] == "OPT") {
@@ -657,7 +831,7 @@ void Terminal::hedge() {
           "独立单币种假设组合 · 原生可编辑持仓表 · 欧式期权与线性期货");
     auto b = panel(content, "组合假设");
     auto name = entry("保护性看跌示例"), ccy = entry("USD"), shock = number(-10, -99, 200),
-         vol = number(5, -490, 490), days = number(7, 0, 3650, 1);
+         vol = number(5, -490, 490), days = number(7, 0, 3650, .1);
     form(b, {{"方案名称", name},
              {"币种", ccy},
              {"价格冲击 %", shock},
@@ -754,22 +928,26 @@ void Terminal::hedge() {
         activateRow(list, [=, this](int i) {
             if (i < 0 || static_cast<size_t>(i) >= models.size())
                 return;
-            auto m = models[i], a = m["assumptions"];
-            gtk_entry_set_text(GTK_ENTRY(name), field(m, "title").c_str());
-            gtk_entry_set_text(GTK_ENTRY(ccy), field(a, "currency").c_str());
-            gtk_spin_button_set_value(GTK_SPIN_BUTTON(shock),
-                                      a["scenario"]["spot"].get<double>() * 100);
-            gtk_spin_button_set_value(GTK_SPIN_BUTTON(vol),
-                                      a["scenario"]["volatility"].get<double>() * 100);
-            gtk_spin_button_set_value(GTK_SPIN_BUTTON(days), a["scenario"]["days"].get<double>());
-            gtk_list_store_clear(hedgeStore);
-            for (auto &p : a["positions"])
-                append({field(p, "id"), field(p, "type"), field(p, "underlying"), field(p, "spot"),
-                        field(p, "quantity"), field(p, "multiplier"),
-                        p.value("right", std::string("call")), field(p, "strike"),
-                        field(p, "years"), text(p.value("volatility", .25) * 100),
-                        text(p.value("rate", .04) * 100), text(p.value("yield", 0.) * 100)});
-            hedgeResult(result, m["result"]);
+            try {
+                const auto &m = models.at(i), &a = m.at("assumptions");
+                const auto &scenario = m.at("result").at("scenario");
+                std::vector<std::vector<std::string>> values;
+                for (const auto &p : a.at("positions"))
+                    values.push_back(hedgeCells(p));
+                gtk_entry_set_text(GTK_ENTRY(name), field(m, "title").c_str());
+                gtk_entry_set_text(GTK_ENTRY(ccy), field(a, "currency").c_str());
+                gtk_spin_button_set_value(GTK_SPIN_BUTTON(shock),
+                                          scenario.at("spot").get<double>() * 100);
+                gtk_spin_button_set_value(GTK_SPIN_BUTTON(vol),
+                                          scenario.at("volatility").get<double>() * 100);
+                gtk_spin_button_set_value(GTK_SPIN_BUTTON(days), scenario.at("days").get<double>());
+                gtk_list_store_clear(hedgeStore);
+                for (const auto &r : values)
+                    append(r);
+                hedgeResult(result, m.at("result"));
+            } catch (const std::exception &e) {
+                footer(e.what());
+            }
         });
     });
     if (testMode)
@@ -781,37 +959,88 @@ void Terminal::margin() {
     auto b = panel(content, "账户连接");
     auto accounts = gtk_combo_box_text_new();
     form(b, {{"本机账户", accounts}});
-    auto result = panel(content, "保证金报告");
-    add(b, button("读取本机账户列表", [=, this] {
-            post("/api/ibkr/accounts", json::object(), [=, this](const json &rows) {
-                brokerAccounts = rows;
-                gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(accounts));
-                for (auto &r : rows)
-                    gtk_combo_box_text_append(
-                        GTK_COMBO_BOX_TEXT(accounts), r["id"].get<std::string>().c_str(),
-                        (field(r, "id") + " · " + field(r, "currency")).c_str());
-                if (!rows.empty())
-                    gtk_combo_box_set_active(GTK_COMBO_BOX(accounts), 0);
-            });
-        }));
-    add(b, button("读取保证金", [=, this] {
-            post("/api/ibkr/margin", {{"account", chosen(accounts)}}, [=](const json &r) {
-                clear(result);
-                std::string state = r.value("status", std::string());
-                add(result, label(state == "critical"     ? "剩余流动性不足"
-                                  : state == "low-buffer" ? "流动性缓冲偏低"
-                                  : state == "reported"   ? "券商已报告"
-                                                          : "数据不足或过期，状态未知",
-                                  "section-title"));
-                add(result, label("剩余流动性 / 净清算值：" + field(r, "liquidity_ratio")));
-                std::vector<std::vector<std::string>> rows;
-                for (auto &v : r["fields"])
-                    rows.push_back({field(v, "label"), field(v, "value"), field(v, "currency"),
-                                    epochText(v.value("broker_timestamp", json(nullptr))),
-                                    v.value("stale", true) ? "过期 / 未知" : "近期"});
-                table(result, {"券商字段", "值", "币种", "券商更新时间 · UTC", "时效"}, rows, 300);
-            });
-        }));
+    auto report = panel(content, "保证金报告");
+    auto result = box();
+    add(report, result);
+    auto reset = [=, this] {
+        ++brokerQuery;
+        clear(result);
+    };
+    on(accounts, "changed", reset);
+    auto readMargin = [=, this] {
+        reset();
+        auto id = chosen(accounts);
+        if (id.empty()) {
+            footer("请先读取并选择账户");
+            return;
+        }
+        auto ticket = brokerQuery;
+        post("/api/ibkr/margin", {{"account", id}}, [=, this](const json &r) {
+            if (ticket != brokerQuery || chosen(accounts) != id) {
+                if (testMode && r.at("account") == "TEST_PREVIOUS" &&
+                    chosen(accounts) == "TEST_ONLY")
+                    staleMarginDropped = true;
+                return;
+            }
+            if (r.at("account") != id)
+                throw std::runtime_error("账户与当前选择不一致，已丢弃返回值。");
+            auto state = r.value("status", std::string());
+            if (testMode) {
+                auto children = gtk_container_get_children(GTK_CONTAINER(result));
+                marginVerified = children == nullptr && id == "TEST_ONLY" &&
+                                 state == "low-buffer" && r.at("liquidity_ratio") == .05;
+                g_list_free(children);
+                if (!marginVerified)
+                    testFailed = true;
+            }
+            add(result, label(id + "   ·   " +
+                                  (state == "critical"     ? "剩余流动性不足"
+                                   : state == "low-buffer" ? "流动性缓冲偏低"
+                                   : state == "reported"   ? "券商已报告"
+                                                           : "数据不足或过期，状态未知"),
+                              "section-title"));
+            add(result, label("剩余流动性 / 净清算值  " + percent(r.at("liquidity_ratio"))));
+            std::vector<std::vector<std::string>> rows;
+            for (const auto &v : r.at("fields"))
+                rows.push_back({field(v, "label"), field(v, "value"), field(v, "currency"),
+                                epochText(v.value("broker_timestamp", json(nullptr))),
+                                v.value("stale", true) ? "过期 / 未知" : "近期"});
+            table(result, {"券商字段", "值", "币种", "券商更新时间 · UTC", "时效"}, rows, 300);
+        });
+    };
+    auto loadAccounts = [=, this] {
+        reset();
+        gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(accounts));
+        auto ticket = brokerQuery;
+        post("/api/ibkr/accounts", json::object(), [=, this](const json &rows) {
+            if (ticket != brokerQuery)
+                return;
+            for (const auto &r : rows)
+                gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(accounts),
+                                          r.at("id").get<std::string>().c_str(),
+                                          (field(r, "id") + " · " + field(r, "currency")).c_str());
+            if (rows.empty()) {
+                footer("当前会话没有可读取的账户");
+                if (testMode)
+                    testFailed = true;
+                return;
+            }
+            gtk_combo_box_set_active(GTK_COMBO_BOX(accounts), 0);
+            if (testMode) {
+                if (rows.size() != 2) {
+                    testFailed = true;
+                    return;
+                }
+                readMargin();
+                gtk_combo_box_set_active(GTK_COMBO_BOX(accounts), 1);
+                readMargin();
+            }
+        });
+    };
+    add(b, button("读取本机账户列表", loadAccounts));
+    add(b, button("读取保证金", readMargin));
+    if (testMode)
+        loadAccounts();
     add(b, label("最短刷新间隔10秒；超过120秒的券商时间戳标记为过期。10%"
                  "仅是本地提醒阈值，不推断强平价格；不叠加证券与商品分项。",
                  "muted"));

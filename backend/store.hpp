@@ -2,8 +2,10 @@
 #include "core.hpp"
 #include "embedded_assets.hpp"
 #include <fstream>
+#include <initializer_list>
 #include <libpq-fe.h>
 #include <memory>
+#include <string_view>
 
 namespace reach {
 class Store {
@@ -35,13 +37,16 @@ class Store {
     void migrate(const std::string &) {
         query(std::string(assets::schema()));
     }
-    json load() {
+    json load(std::initializer_list<std::string_view> requested = {}) {
         bool own_transaction = PQtransactionStatus(conn.get()) == PQTRANS_IDLE;
         if (own_transaction)
             query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         try {
             json d = empty_data();
             for (auto &k : collections) {
+                if (requested.size() &&
+                    std::find(requested.begin(), requested.end(), k) == requested.end())
+                    continue;
                 auto r = query("SELECT payload::text FROM " + k + " ORDER BY id");
                 for (int i = 0; i < PQntuples(r.get()); ++i)
                     d[k].push_back(json::parse(PQgetvalue(r.get(), i, 0)));
@@ -58,11 +63,101 @@ class Store {
             throw;
         }
     }
-    json import(const json &batch) {
+    json ledger() {
+        return load(
+            {"instruments", "trades", "cashflows", "splits", "quotes", "fx", "reconciliations"});
+    }
+    // Restrict replay to existing SEC documents for this issuer. Never load broker exports here.
+    json archived_sec(const std::string &cik) {
+        auto r = query("SELECT payload->'document' FROM raw_sources "
+                       "WHERE payload->>'source'='SEC CompanyFacts' AND id LIKE 'sec-raw-%' "
+                       "AND ltrim(payload->>'entity_cik','0')=ltrim($1::text,'0') ORDER BY id",
+                       {cik});
+        json docs = json::array();
+        for (int i = 0; i < PQntuples(r.get()); ++i)
+            docs.push_back(json::parse(PQgetvalue(r.get(), i, 0)));
+        return docs;
+    }
+    json flex_review(const std::string &as_of) {
+        auto r = query("SELECT payload->'document' FROM raw_sources WHERE "
+                       "payload->>'source'='IBKR Flex history' AND id LIKE 'flex-history-%' "
+                       "AND payload->>'date' <= $1 ORDER BY payload->>'date' DESC LIMIT 1",
+                       {as_of});
+        if (!PQntuples(r.get()))
+            return json::object();
+        return json::parse(PQgetvalue(r.get(), 0, 0));
+    }
+    // Load only one daily Flex account, excluding manual entries, older adapters,
+    // unrelated research data and any events after the requested close.
+    std::pair<json, json> investment_inputs(const std::string &as_of) {
+        query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        try {
+            json receipt = json::object(), ledger = empty_data();
+            auto r = query("SELECT payload::text FROM raw_sources WHERE "
+                           "payload->>'source'='IBKR Flex history' AND id LIKE 'flex-history-%' "
+                           "AND payload->'document'->'summary'->>'from'<=$1 "
+                           "ORDER BY payload->>'date' DESC LIMIT 1",
+                           {as_of});
+            if (PQntuples(r.get())) {
+                receipt = json::parse(PQgetvalue(r.get(), 0, 0));
+                const auto owner = str(receipt, "account"),
+                           until = std::min(as_of, str(receipt, "date"));
+                for (std::string kind :
+                     {"trades", "cashflows", "reconciliations", "quotes", "fx"}) {
+                    auto rows = query("SELECT payload::text FROM " + kind +
+                                          " WHERE payload->>'account'=$1 "
+                                          "AND payload->>'source'='IBKR Flex history' AND "
+                                          "payload->>'date'<=$2 ORDER BY id",
+                                      {owner, until});
+                    for (int i = 0; i < PQntuples(rows.get()); ++i)
+                        ledger[kind].push_back(json::parse(PQgetvalue(rows.get(), i, 0)));
+                }
+                auto ins = query("SELECT payload::text FROM instruments WHERE id IN (SELECT "
+                                 "payload->>'instrument' FROM trades "
+                                 "WHERE payload->>'account'=$1 AND payload->>'source'='IBKR Flex "
+                                 "history' AND payload->>'date'<=$2)",
+                                 {owner, until});
+                for (int i = 0; i < PQntuples(ins.get()); ++i)
+                    ledger["instruments"].push_back(json::parse(PQgetvalue(ins.get(), i, 0)));
+            }
+            query("COMMIT");
+            return {std::move(receipt), std::move(ledger)};
+        } catch (...) {
+            if (auto r = PQexec(conn.get(), "ROLLBACK"))
+                PQclear(r);
+            throw;
+        }
+    }
+    // Never stack two versions of an account's history. A longer export must
+    // include the old immutable events, even when a correction changed their IDs.
+    static void history_scope(const json &current, const json &batch) {
+        const auto owner = str(batch.at("raw_sources").at(0), "account");
+        for (auto kind : {"trades", "cashflows", "reconciliations", "splits"}) {
+            std::set<std::string> ids;
+            for (const auto &row : batch.at(kind))
+                ids.insert(str(row, "id"));
+            for (const auto &row : current.at(kind)) {
+                if (str(row, "account") == owner)
+                    require(ids.contains(str(row, "id")),
+                            "History conflicts with existing account events");
+                else
+                    require(row.value("source", "") != "IBKR Flex history",
+                            "Use a separate workspace for another Flex account");
+            }
+        }
+    }
+    void preview_history(const json &batch) {
+        auto current = ledger();
+        history_scope(current, batch);
+        portfolio(merge_data(std::move(current), batch), "2200-12-31");
+    }
+    json import(const json &batch, bool history = false) {
         query("BEGIN ISOLATION LEVEL READ COMMITTED");
         try {
             query("SELECT pg_advisory_xact_lock(736283192)");
             auto current = load();
+            if (history)
+                history_scope(current, batch);
             auto merged = merge_data(current, batch);
             // Replay the complete ledger before any write: reject oversells even when importing old
             // events.

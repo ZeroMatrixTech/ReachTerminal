@@ -10,6 +10,10 @@ allowed={'backend':{'.hpp','.cpp'},'desktop':{'.hpp','.cpp'},'frontend':{'.html'
 files=[root/f for f in ['CMakeLists.txt','README.md','LICENSE','.gitignore','.clang-format']]
 for directory,extensions in allowed.items():
  for f in (root/directory).rglob('*'):
+  if directory == 'examples' and f.relative_to(root/directory).as_posix() not in {
+      'demo.json','flex-sample.xml','ibm-instrument.json','instrument.json','sec-synthetic.json'}:
+   continue
+  if f.name.startswith(('ReachTerminal-History-', 'ReachTerminal-Flex-')):continue
   if f.is_file() and not f.is_symlink() and f.suffix in extensions and '__pycache__' not in f.parts:files.append(f)
 with tarfile.open(target,'w:gz') as tar:
  for f in sorted(files):

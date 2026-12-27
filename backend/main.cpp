@@ -1,20 +1,30 @@
+#include "budget.hpp"
 #include "core.hpp"
+#include "drivers.hpp"
 #include "environment.hpp"
+#include "flex_history.hpp"
 #include "ibkr.hpp"
 #include "imports.hpp"
+#include "investment.hpp"
 #include "market.hpp"
 #include "public_data.hpp"
 #include "store.hpp"
+#include "strategy_profile.hpp"
 #include <filesystem>
 #include <httplib.h>
 #include <iostream>
 #include <mutex>
 #include <random>
 
-#ifndef REACH_ROOT
-#define REACH_ROOT "."
-#endif
 using namespace reach;
+static std::string default_root() {
+    std::error_code ec;
+    auto dir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+    if (!ec && dir.filename() == "build" &&
+        std::filesystem::exists(dir.parent_path() / "CMakeLists.txt"))
+        return dir.parent_path().string();
+    return ".";
+}
 std::string env(const char *key, std::string fallback = "") {
     auto p = std::getenv(key);
     return p ? p : fallback;
@@ -26,8 +36,9 @@ std::string read_file(const std::string &path) {
     require(s.size() <= 32 * 1024 * 1024, "File too large");
     return s;
 }
-json metrics(const json &data, const std::string &instrument, const std::string &asof) {
-    auto research = fundamentals(data, instrument, asof);
+json metrics(const json &data, const std::string &instrument, const std::string &asof,
+             bool details = true) {
+    auto research = fundamentals(data, instrument, asof, details);
     json ins;
     for (auto &i : data["instruments"])
         if (str(i, "id") == instrument)
@@ -35,15 +46,26 @@ json metrics(const json &data, const std::string &instrument, const std::string 
     require(!ins.is_null(), "Unknown instrument");
     auto c = str(ins, "currency");
     std::map<std::string, json> f;
-    for (auto &v : research["selected"])
-        if (str(v, "unit") == c || str(v, "unit") == c + "/shares" || str(v, "unit") == "shares")
-            f[str(v, "concept")] = v;
+    for (const auto &v : research["selected"]) {
+        const auto key = str(v, "concept");
+        const auto unit = key == "shares" ? "shares" : key == "eps_diluted" ? c + "/shares" : c;
+        const bool instant = key == "shares" || key == "equity";
+        if (str(v, "unit") == unit && str(v, "period_kind") == (instant ? "instant" : "annual"))
+            f[key] = v;
+    }
     json quote;
     for (auto &q : data["quotes"])
         if (str(q, "instrument") == instrument && str(q, "date") <= asof &&
             (quote.is_null() || std::make_pair(str(q, "date"), str(q, "id")) >
                                     std::make_pair(str(quote, "date"), str(quote, "id"))))
             quote = q;
+    std::string lastSplit;
+    for (const auto &s : data["splits"])
+        if (str(s, "instrument") == instrument && str(s, "date") <= asof)
+            lastSplit = std::max(lastSplit, str(s, "date"));
+    const bool staleSplit = !quote.is_null() && str(quote, "date") < lastSplit;
+    if (staleSplit)
+        quote = nullptr;
     json out = {{"price", quote.is_null() ? json(nullptr) : json(number(dec(quote, "price")))},
                 {"pe", nullptr},
                 {"pb", nullptr},
@@ -52,6 +74,13 @@ json metrics(const json &data, const std::string &instrument, const std::string 
                 {"net_margin", nullptr},
                 {"currency", c},
                 {"warnings", json::array()}};
+    if (staleSplit)
+        out["warnings"].push_back("拆股后缺少新报价，已暂停价格估值。");
+    for (auto key : {"shares", "eps_diluted"})
+        if (f.contains(key) && str(f.at(key), "period_end") < lastSplit) {
+            f.erase(key);
+            out["warnings"].push_back(std::string("拆股后待核对每股口径 · ") + key);
+        }
     auto annual = [&](const char *k) {
         return f.contains(k) && str(f[k], "period_kind") == "annual";
     };
@@ -86,6 +115,9 @@ json metrics(const json &data, const std::string &instrument, const std::string 
     research["quote"] = quote;
     if (!quote.is_null() && days(str(quote, "date"), asof) > 4)
         research["metrics"]["warnings"].push_back("Price older than four calendar days");
+    if (!details)
+        return research;
+    research["statements"] = financial_statements(research.at("history"), c, asof);
     for (auto kind : {"bars", "news", "notes", "valuations", "estimates"}) {
         research[kind] = json::array();
         for (auto &v : data[kind])
@@ -100,17 +132,153 @@ json metrics(const json &data, const std::string &instrument, const std::string 
 int main(int argc, char **argv) {
     try {
         curl_global_init(CURL_GLOBAL_DEFAULT);
-        std::string root = env("REACH_ROOT", REACH_ROOT),
+        std::string root = env("REACH_ROOT", default_root()),
                     dsn = env("REACH_DATABASE_URL", "dbname=reachterminal_live");
         Store store(dsn);
         auto mode = env("REACH_ENV", "user");
         workspace_environment(mode, store.database_name());
+        std::string command = argc > 1 ? argv[1] : "serve";
+        auto analyze = [&](const std::string &as_of) {
+            date(as_of);
+            require(mode == "test" || mode == "user", "Flex analysis unavailable in demo");
+            auto [receipt, ledger] = store.investment_inputs(as_of);
+            if (receipt.empty())
+                return json::object();
+            flex_account(mode, str(receipt, "account"));
+            return investment_analysis(ledger, receipt, as_of);
+        };
+        auto risk_view = [&](const std::string &as_of, const RiskSettings &settings) {
+            auto account = analyze(as_of);
+            if (account.empty())
+                return json::object();
+            auto through = str(account, "through");
+            return flex_risk(account, cached_reference(mode, root, settings.benchmark, through),
+                             cached_reference(mode, root, settings.rate, through),
+                             settings.flow_pct);
+        };
+        auto strategy_view = [&](const std::string &as_of, const StrategyOptions &options,
+                                 const RiskSettings &settings) {
+            date(as_of);
+            require(mode == "test" || mode == "user", "Strategies unavailable in demo");
+            auto [receipt, ledger] = store.investment_inputs(as_of);
+            if (receipt.empty())
+                return json::object();
+            StrategyFiles files(mode, root, str(receipt, "account"));
+            auto analysis = investment_analysis(ledger, receipt, as_of);
+            if (analysis.empty())
+                return json::object();
+            auto through = str(analysis, "through");
+            auto risk =
+                flex_risk(analysis, cached_reference(mode, root, settings.benchmark, through),
+                          cached_reference(mode, root, settings.rate, through), settings.flow_pct);
+            auto profile = files.load();
+            auto out = strategy_analysis(ledger, receipt, analysis, risk, options, profile);
+            out["revision"] = files.revision(profile.labels);
+            return out;
+        };
+        auto drivers_view = [&](const std::string &as_of, const DriverOptions &options) {
+            date(as_of);
+            require(mode == "test" || mode == "user", "Driver analysis unavailable in demo");
+            auto [receipt, ledger] = store.investment_inputs(as_of);
+            if (receipt.empty())
+                return json::object();
+            StrategyFiles files(mode, root, str(receipt, "account"));
+            auto analysis = investment_analysis(ledger, receipt, as_of);
+            if (analysis.empty())
+                return json::object();
+            auto through = str(analysis, "through");
+            auto data = driver_cache(mode, root, through);
+            return drivers_analysis(ledger, receipt, analysis, files.load(), data,
+                                    cached_reference(mode, root, "NASDAQNQGIT", through), options);
+        };
+        auto budget_view = [&](const std::string &as_of, const budget::Settings &options) {
+            date(as_of);
+            require(mode == "test" || mode == "user", "Risk budgets unavailable in demo");
+            auto [receipt, ledger] = store.investment_inputs(as_of);
+            if (receipt.empty())
+                return json::object();
+            StrategyFiles files(mode, root, str(receipt, "account"));
+            auto analysis = investment_analysis(ledger, receipt, as_of);
+            if (analysis.empty())
+                return json::object();
+            auto through = str(analysis, "through");
+            return budget::analyze(ledger, receipt, analysis, files.load(),
+                                   driver_cache(mode, root, through),
+                                   cached_reference(mode, root, "NASDAQNQGIT", through), options);
+        };
+        auto refresh = [&] {
+            return refresh_references(
+                mode, root, [&](const std::string &url) { return public_fetch(mode, url); });
+        };
+        if (command == "refresh-benchmarks") {
+            require(argc == 2, "Usage: reachterminal refresh-benchmarks");
+            auto update = refresh();
+            std::cout << update.dump() << '\n';
+            return std::all_of(update.begin(), update.end(),
+                               [](const auto &v) { return v.at("updated") == true; })
+                       ? 0
+                       : 1;
+        }
+        if (command == "budget-flex") {
+            require(argc <= 4 && (argc != 4 || std::string(argv[3]) == "-"),
+                    "Usage: reachterminal budget-flex [DATE [-]]");
+            json params = json::object();
+            if (argc == 4) {
+                std::string data(65537, '\0');
+                std::cin.read(data.data(), static_cast<std::streamsize>(data.size()));
+                require(std::cin.gcount() <= 65536, "Budget settings too large");
+                data.resize(static_cast<size_t>(std::cin.gcount()));
+                params = json::parse(data, nullptr, false);
+            }
+            std::cout << budget_view(argc >= 3 ? argv[2] : today(), budget::settings(params)).dump()
+                      << '\n';
+            return 0;
+        }
+        if (command == "drivers-flex") {
+            require(argc <= 5,
+                    "Usage: reachterminal drivers-flex [DATE [PERIOD [EQUITY_PERCENT]]]");
+            json params = {{"period", argc >= 4 ? argv[3] : "ALL"}};
+            if (argc == 5) {
+                require(std::regex_match(argv[4], std::regex("0|[1-9][0-9]?|100")),
+                        "Expected stock weight 0-100");
+                params["equity_pct"] = std::stoi(argv[4]);
+            }
+            std::cout << drivers_view(argc >= 3 ? argv[2] : today(), driver_options(params)).dump()
+                      << '\n';
+            return 0;
+        }
+        if (command == "strategy-flex") {
+            require(argc <= 8, "Usage: reachterminal strategy-flex [DATE [DIMENSION [WINDOW "
+                               "[PERIOD [BENCHMARK [RATE]]]]]]");
+            auto options =
+                strategy_options(argc >= 4 ? argv[3] : "strategy", argc >= 6 ? argv[5] : "ALL",
+                                 argc >= 5 ? argv[4] : "60");
+            auto settings = risk_settings(argc >= 7 ? argv[6] : "NASDAQNQGIT",
+                                          argc >= 8 ? argv[7] : "DGS3MO", "20");
+            std::cout << strategy_view(argc >= 3 ? argv[2] : today(), options, settings).dump()
+                      << '\n';
+            return 0;
+        }
+        if (command == "risk-flex") {
+            require(argc <= 6, "Usage: reachterminal risk-flex [DATE [NASDAQNQGIT|SP500 "
+                               "[DGS3MO|ZERO [FLOW_PERCENT]]]]");
+            auto settings =
+                risk_settings(argc >= 4 ? argv[3] : "NASDAQNQGIT", argc >= 5 ? argv[4] : "DGS3MO",
+                              argc >= 6 ? argv[5] : "20");
+            std::cout << risk_view(argc >= 3 ? argv[2] : today(), settings).dump() << '\n';
+            return 0;
+        }
+        // Read-only CLI is also usable against an existing read-only database.
+        if (command == "analyze-flex") {
+            require(argc <= 3, "Usage: reachterminal analyze-flex [YYYY-MM-DD]");
+            std::cout << analyze(argc == 3 ? argv[2] : today()).dump() << '\n';
+            return 0;
+        }
         store.migrate(root);
         auto import_batch = [&](const json &batch) {
             user_batch(mode, batch);
             return store.import(batch);
         };
-        std::string command = argc > 1 ? argv[1] : "serve";
         if (command == "init") {
             std::cout << "Database ready\n";
             return 0;
@@ -121,7 +289,7 @@ int main(int argc, char **argv) {
             auto body = read_file(argv[2]);
             json batch;
             if (command == "import-flex")
-                batch = flex_import(body);
+                batch = flex_import(body, mode);
             else if (command == "import-sec") {
                 require(argc >= 4, "Instrument ID required");
                 batch = sec_import(json::parse(body), argv[3]);
@@ -136,7 +304,7 @@ int main(int argc, char **argv) {
         }
         require(command == "serve", "Unknown command");
         httplib::Server server;
-        std::mutex mutex;
+        std::mutex mutex, gateway_mutex, reference_mutex;
         std::random_device rd;
         std::ostringstream tok;
         for (int i = 0; i < 8; ++i)
@@ -164,6 +332,12 @@ int main(int argc, char **argv) {
                 res.set_content("Cross-origin requests prohibited", "text/plain");
                 return httplib::Server::HandlerResponse::Handled;
             }
+            if (req.has_header("X-Reach-Environment") &&
+                req.get_header_value("X-Reach-Environment") != mode) {
+                res.status = 403;
+                res.set_content("Workspace changed", "text/plain");
+                return httplib::Server::HandlerResponse::Handled;
+            }
             if (req.method != "GET" && req.method != "HEAD" &&
                 req.get_header_value("X-Reach-Token") != token) {
                 res.status = 403;
@@ -183,9 +357,14 @@ int main(int argc, char **argv) {
             res.set_header("Cache-Control", "no-store");
         });
         auto route = [&](const std::string &path, bool post, auto fn) {
-            auto handler = [&, fn](const httplib::Request &req, httplib::Response &res) {
+            auto handler = [&, fn, broker = path.starts_with("/api/ibkr/"),
+                            references = path == "/api/benchmarks/refresh"](
+                               const httplib::Request &req, httplib::Response &res) {
                 try {
-                    std::lock_guard<std::mutex> lock(mutex);
+                    // Gateway reads have their own state and never touch libpq.
+                    std::lock_guard<std::mutex> lock(broker       ? gateway_mutex
+                                                     : references ? reference_mutex
+                                                                  : mutex);
                     auto result = fn(req);
                     res.set_content(result.dump(), "application/json; charset=utf-8");
                 } catch (const std::exception &e) {
@@ -212,30 +391,34 @@ int main(int argc, char **argv) {
         });
         route("/api/health", false, [&](const auto &) {
             return json{{"ok", true},
+                        {"api_revision", 9},
                         {"database", "PostgreSQL"},
                         {"environment", mode},
                         {"trading_enabled", false}};
         });
-        route("/api/instruments", false, [&](const auto &) { return store.load()["instruments"]; });
+        route("/api/instruments", false,
+              [&](const auto &) { return store.load({"instruments"})["instruments"]; });
         route("/api/portfolio", false,
-              [&](const auto &req) { return portfolio(store.load(), asof(req), true); });
+              [&](const auto &req) { return portfolio(store.ledger(), asof(req), true); });
         route("/api/research", false, [&](const auto &req) {
             require(req.has_param("instrument"), "Instrument required");
-            return metrics(store.load(), req.get_param_value("instrument"), asof(req));
+            return metrics(store.load({"instruments", "quotes", "splits", "facts", "bars", "news",
+                                       "notes", "valuations", "estimates"}),
+                           req.get_param_value("instrument"), asof(req));
         });
         route("/api/peers", false, [&](const auto &req) {
             json out = json::array();
-            auto data = store.load();
+            auto data = store.load({"instruments", "quotes", "splits", "facts"});
             auto d = asof(req);
             for (auto &i : data["instruments"]) {
-                auto m = metrics(data, str(i, "id"), d);
+                auto m = metrics(data, str(i, "id"), d, false);
                 out.push_back({{"instrument", i}, {"metrics", m["metrics"]}});
             }
             return out;
         });
         route("/api/news", false, [&](const auto &req) {
             json out = json::array();
-            auto data = store.load();
+            auto data = store.load({"news"});
             for (auto &n : data["news"])
                 if (str(n, "date") <= asof(req))
                     out.push_back(n);
@@ -259,7 +442,7 @@ int main(int argc, char **argv) {
                         {"imports", store.runs()},
                         {"consensus", "User-supplied licensed records only; no "
                                       "bundled global consensus feed"},
-                        {"margin", "Broker margin estimation not implemented"}};
+                        {"margin", "On-demand IBKR totals, no house margin estimate"}};
         });
         route("/api/export", false, [&](const auto &) { return store.load(); });
         route("/api/import", true,
@@ -273,11 +456,152 @@ int main(int argc, char **argv) {
             return import_batch(json::parse(read_file(root + "/examples/demo.json")));
         });
         route("/api/import/flex", true,
-              [&](const auto &req) { return import_batch(flex_import(req.body)); });
+              [&](const auto &req) { return import_batch(flex_import(req.body, mode)); });
+        route("/api/flex/history", true, [&](const httplib::Request &req) {
+            require(req.get_header_value("X-Reach-Environment") == mode && mode != "demo",
+                    "Daily Flex requires an explicit user or test workspace");
+            auto request = json::parse(req.body, nullptr, false);
+            require(request.is_object() && request.contains("documents") &&
+                        (!request.contains("apply") || request.at("apply").is_boolean()),
+                    "Invalid Flex history request");
+            auto batch = flex_history(request.at("documents"), mode);
+            user_batch(mode, batch);
+            const auto &doc = batch.at("raw_sources").at(0).at("document");
+            auto reply = doc.at("summary");
+            bool apply = request.value("apply", false);
+            reply["applied"] = apply;
+            if (apply)
+                reply.update(store.import(batch, true));
+            else
+                store.preview_history(batch);
+            return reply;
+        });
+        route("/api/flex/review", false,
+              [&](const auto &req) { return store.flex_review(asof(req)); });
+        route("/api/flex/performance", false, [&](const httplib::Request &req) {
+            require(req.get_header_value("X-Reach-Environment") == mode,
+                    "Explicit Flex workspace required");
+            return analyze(asof(req));
+        });
+        route("/api/flex/risk", false, [&](const httplib::Request &req) {
+            require(req.get_header_value("X-Reach-Environment") == mode,
+                    "Explicit Flex workspace required");
+            for (const auto &[key, _] : req.params)
+                require(
+                    (key == "as_of" || key == "benchmark" || key == "rate" || key == "flow_pct") &&
+                        req.get_param_value_count(key) == 1,
+                    "Invalid risk parameter");
+            auto param = [&](const char *name, const char *fallback) {
+                return req.has_param(name) ? req.get_param_value(name) : std::string(fallback);
+            };
+            return risk_view(asof(req),
+                             risk_settings(param("benchmark", "NASDAQNQGIT"),
+                                           param("rate", "DGS3MO"), param("flow_pct", "20")));
+        });
+        route("/api/flex/budget", true, [&](const httplib::Request &req) {
+            require(req.get_header_value("X-Reach-Environment") == mode &&
+                        req.target.find('?') == std::string::npos && req.body.size() <= 65536,
+                    "Expected local budget inputs");
+            auto params = json::parse(req.body, nullptr, false);
+            auto day = str(params, "as_of");
+            params.erase("as_of");
+            return budget_view(day, budget::settings(params));
+        });
+        route("/api/flex/drivers", true, [&](const httplib::Request &req) {
+            require(req.get_header_value("X-Reach-Environment") == mode && req.params.empty() &&
+                        req.body.size() <= 32768,
+                    "Expected local driver analysis request");
+            auto options = json::parse(req.body, nullptr, false);
+            auto day = str(options, "as_of");
+            options.erase("as_of");
+            return drivers_view(day, driver_options(options));
+        });
+        route("/api/flex/strategy", false, [&](const httplib::Request &req) {
+            // Some cpp-httplib builds collapse identical key/value pairs.
+            if (req.target.find('?') != std::string::npos)
+                require(req.params.size() == 1 + static_cast<size_t>(std::count(
+                                                     req.target.begin(), req.target.end(), '&')),
+                        "Invalid or duplicate strategy query");
+            require(req.get_header_value("X-Reach-Environment") == mode,
+                    "Explicit Flex workspace required");
+            for (const auto &[key, _] : req.params)
+                require((key == "as_of" || key == "dimension" || key == "period" ||
+                         key == "window" || key == "benchmark" || key == "rate") &&
+                            req.get_param_value_count(key) == 1,
+                        "Invalid strategy parameter");
+            auto param = [&](const char *key, const char *fallback) {
+                return req.has_param(key) ? req.get_param_value(key) : std::string(fallback);
+            };
+            return strategy_view(
+                asof(req),
+                strategy_options(param("dimension", "strategy"), param("period", "ALL"),
+                                 param("window", "60")),
+                risk_settings(param("benchmark", "NASDAQNQGIT"), param("rate", "DGS3MO"), "20"));
+        });
+        route("/api/flex/strategy/label", true, [&](const httplib::Request &req) {
+            require(req.get_header_value("X-Reach-Environment") == mode &&
+                        (mode == "test" || mode == "user") && req.params.empty() &&
+                        req.body.size() <= 2048,
+                    "Expected a local strategy label request");
+            auto body = json::parse(req.body, nullptr, false);
+            auto day = str(body, "as_of");
+            date(day);
+            auto [receipt, ledger] = store.investment_inputs(day);
+            auto owner = str(receipt, "account");
+            return StrategyFiles(mode, root, owner).update(body, ledger, owner);
+        });
+        route("/api/benchmarks/refresh", true, [&](const httplib::Request &req) {
+            require(req.get_header_value("X-Reach-Environment") == mode && req.params.empty() &&
+                        json::parse(req.body, nullptr, false) == json::object(),
+                    "Expected workspace and empty benchmark request");
+            return refresh();
+        });
         route("/api/import/sec", true, [&](const auto &req) {
             require(req.has_param("instrument"), "Instrument required");
             return import_batch(
                 sec_import(json::parse(req.body), req.get_param_value("instrument")));
+        });
+        route("/api/sec/reindex", true, [&](const auto &req) {
+            const auto body = json::parse(req.body);
+            auto instrument = str(body, "instrument");
+            auto data = store.load({"instruments", "facts"});
+            std::string cik;
+            for (const auto &ins : data.at("instruments"))
+                if (str(ins, "id") == instrument)
+                    cik = ins.value("sec_cik", "");
+            require(!cik.empty(), "请先为当前标的登记 SEC CIK。");
+            auto docs = store.archived_sec(cik);
+            require(!docs.empty(), "本机还没有该公司的 SEC 存档，请先导入或抓取财报。");
+            json update = {{"facts", json::array()}};
+            std::map<std::string, const json *> known;
+            for (const auto &fact : data.at("facts"))
+                known.emplace(str(fact, "id"), &fact);
+            std::set<std::string> added;
+            for (const auto &doc : docs) {
+                auto parsed = sec_import(doc, instrument);
+                for (const auto &f : parsed.at("facts")) {
+                    require(std::stoull(str(f, "entity_cik")) == std::stoull(cik),
+                            "Archived SEC document has a different CIK");
+                    auto key = str(f, "id");
+                    if (auto it = known.find(key); it != known.end()) {
+                        require(*it->second == f, "Conflicting archived SEC fact");
+                    } else if (added.insert(key).second)
+                        update.at("facts").push_back(f);
+                }
+            }
+            user_batch(mode, update);
+            bool apply = body.value("apply", false);
+            int inserted = 0;
+            if (!added.empty()) {
+                if (apply)
+                    inserted = import_batch(update).at("inserted").get<int>();
+                else
+                    merge_data(std::move(data), update);
+            }
+            return json{{"documents", docs.size()},
+                        {"available", added.size()},
+                        {"inserted", inserted},
+                        {"applied", apply}};
         });
         std::chrono::steady_clock::time_point lastfetch{};
         route("/api/sec/fetch", true, [&](const auto &req) {
@@ -286,7 +610,7 @@ int main(int argc, char **argv) {
             require(std::chrono::steady_clock::now() - lastfetch > std::chrono::seconds(2),
                     "Wait two seconds between SEC fetches");
             lastfetch = std::chrono::steady_clock::now();
-            auto data = store.load();
+            auto data = store.load({"instruments"});
             bool bound = false;
             for (auto &i : data["instruments"]) {
                 require(!str(i, "id").starts_with("demo:"), "Use a separate real-data database");
@@ -307,7 +631,7 @@ int main(int argc, char **argv) {
         route("/api/market/daily", true, [&](const auto &req) {
             require(mode == "user", "External daily requests disabled outside user workspace");
             auto v = json::parse(req.body);
-            auto data = store.load();
+            auto data = store.load({"instruments"});
             for (auto &r : data["instruments"])
                 require(!str(r, "id").starts_with("demo:"), "Use a separate real-data database");
             json ins;
@@ -315,7 +639,7 @@ int main(int argc, char **argv) {
                 if (str(i, "id") == str(v, "instrument"))
                     ins = i;
             require(!ins.is_null(), "Register the instrument first");
-            require(str(ins, "country") == "US" && str(ins, "currency") == "USD", "US/USD only");
+            require(supports_alpha_daily(ins), "US/USD only");
             require(std::chrono::steady_clock::now() - last_daily > std::chrono::seconds(15),
                     "Wait 15 seconds between daily requests; provider daily quotas "
                     "also apply");
@@ -362,7 +686,7 @@ int main(int argc, char **argv) {
               [&](const auto &req) { return hedge_book(json::parse(req.body)); });
         route("/api/hedge/models", false, [&](const auto &req) {
             json rows = json::array();
-            auto data = store.load();
+            auto data = store.load({"hedge_models"});
             for (auto &v : data["hedge_models"])
                 if (str(v, "date") <= asof(req))
                     rows.push_back(v);
@@ -374,8 +698,9 @@ int main(int argc, char **argv) {
             v["id"] = "hedge-" + hash(v.dump() + std::to_string(epoch_ms()));
             return import_batch(json{{"hedge_models", json::array({v})}});
         });
-        route("/api/macro", false,
-              [&](const auto &req) { return macro_view(store.load(), asof(req)); });
+        route("/api/macro", false, [&](const auto &req) {
+            return macro_view(store.load({"macro_observations"}), asof(req));
+        });
         auto last_public = std::chrono::steady_clock::time_point{};
         auto public_pacing = [&]() {
             auto now = std::chrono::steady_clock::now();
@@ -399,9 +724,11 @@ int main(int argc, char **argv) {
                 public_fetch(mode, "https://www.federalreserve.gov/feeds/press_all.xml")));
         });
         route("/api/dcf", true, [&](const auto &req) { return dcf(json::parse(req.body)); });
+        route("/api/dcf/sensitivity", true,
+              [&](const auto &req) { return dcf_grid(json::parse(req.body)); });
         route("/api/stress", true, [&](const auto &req) {
             auto v = json::parse(req.body);
-            return stress(portfolio(store.load(), v.value("as_of", today())), v);
+            return stress(portfolio(store.ledger(), v.value("as_of", today())), v);
         });
         route("/api/notes", true, [&](const auto &req) {
             auto v = json::parse(req.body);

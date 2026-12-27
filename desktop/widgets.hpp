@@ -1,4 +1,7 @@
 #pragma once
+#include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <gtk/gtk.h>
@@ -22,6 +25,46 @@ inline std::string text(const json &v) {
 }
 inline std::string field(const json &v, const char *k) {
     return v.contains(k) ? text(v[k]) : "—";
+}
+inline std::string percent(const json &v) {
+    return v.is_number() ? text(v.get<double>() * 100.) + "%" : "—";
+}
+inline std::string quantityText(const json &v) {
+    if (!v.is_number())
+        return text(v);
+    std::ostringstream s;
+    s << std::fixed << std::setprecision(6) << v.get<double>();
+    auto n = s.str();
+    n.erase(n.find_last_not_of('0') + 1);
+    if (n.back() == '.')
+        n.pop_back();
+    return n;
+}
+inline double inputNumber(const std::string &input) {
+    double v;
+    const auto end = input.data() + input.size();
+    auto parsed = std::from_chars(input.data(), end, v);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(v))
+        throw std::runtime_error("请填写有效数字，使用小数点。");
+    return v;
+}
+inline std::vector<std::string> hedgeCells(const json &p) {
+    bool option = p.at("type") == "OPT";
+    auto scaled = [&](const char *name, double fallback) {
+        return json(option ? p.at(name).get<double>() * 100 : fallback).dump();
+    };
+    return {field(p, "id"),
+            field(p, "type"),
+            field(p, "underlying"),
+            p.at("spot").dump(),
+            p.at("quantity").dump(),
+            p.at("multiplier").dump(),
+            option ? field(p, "right") : "call",
+            option ? p.at("strike").dump() : "100",
+            option ? p.at("years").dump() : "0.5",
+            scaled("volatility", 25),
+            scaled("rate", 4),
+            scaled("yield", 0)};
 }
 inline std::string epochText(const json &v) {
     if (!v.is_number_integer() || v.get<int64_t>() <= 0)
@@ -61,7 +104,7 @@ inline std::string value(GtkWidget *w) {
 }
 inline GtkWidget *number(double v, double low = -1e18, double high = 1e18, double step = .1) {
     auto w = gtk_spin_button_new_with_range(low, high, step);
-    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(w), 4);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(w), step == 1 ? 0 : 4);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), v);
     return w;
 }
@@ -159,8 +202,10 @@ inline void activateRow(GtkWidget *view, std::function<void(int)> f) {
         view, "row-activated",
         G_CALLBACK((+[](GtkTreeView *, GtkTreePath *path, GtkTreeViewColumn *, gpointer p) {
             auto index = gtk_tree_path_get_indices(path);
-            if (index)
-                (*static_cast<std::function<void(int)> *>(p))(index[0]);
+            if (index) {
+                auto fn = *static_cast<std::function<void(int)> *>(p);
+                fn(index[0]);
+            }
         })),
         p, +[](gpointer p, GClosure *) { delete static_cast<std::function<void(int)> *>(p); },
         G_CONNECT_DEFAULT);
@@ -180,11 +225,7 @@ inline double plotNumber(const json &v) {
     }
     if (v.is_string())
         try {
-            auto str = v.get<std::string>();
-            size_t used = 0;
-            auto n = std::stod(str, &used);
-            if (used == str.size() && std::isfinite(n))
-                return n;
+            return inputNumber(v.get_ref<const std::string &>());
         } catch (const std::exception &) {
         }
     return NAN;
@@ -193,21 +234,104 @@ struct Plot {
     std::vector<std::string> dates;
     std::vector<double> values;
     std::string title;
+    std::vector<int> offsets;
+    int widestGap = 0;
+    void calendarAxis() {
+        offsets.clear();
+        widestGap = 0;
+        if (dates.size() < 2)
+            return;
+        using namespace std::chrono;
+        sys_days first;
+        std::vector<int> order;
+        int gap = 0;
+        for (const auto &s : dates) {
+            if (s.size() != 10 || s[4] != '-' || s[7] != '-')
+                return;
+            auto part = [&](size_t pos, size_t n) {
+                unsigned x = 0;
+                auto end = s.data() + pos + n;
+                auto parsed = std::from_chars(s.data() + pos, end, x);
+                return parsed.ec == std::errc{} && parsed.ptr == end ? x : 0u;
+            };
+            year_month_day d{year(static_cast<int>(part(0, 4))), month(part(5, 2)),
+                             day(part(8, 2))};
+            if (!d.ok() || int(d.year()) < 1900)
+                return;
+            if (order.empty())
+                first = sys_days(d);
+            int offset = static_cast<int>((sys_days(d) - first).count());
+            if (!order.empty()) {
+                if (offset <= order.back())
+                    return;
+                gap = std::max(gap, offset - order.back());
+            }
+            order.push_back(offset);
+        }
+        offsets = std::move(order);
+        widestGap = gap;
+    }
+    double position(size_t i) const {
+        if (!offsets.empty())
+            return static_cast<double>(offsets.at(i)) / offsets.back();
+        return static_cast<double>(i) / std::max<size_t>(1, dates.size() - 1);
+    }
+    size_t nearest(double fraction) const {
+        if (dates.size() < 2)
+            return 0;
+        fraction = std::clamp(fraction, 0., 1.);
+        if (offsets.empty())
+            return std::lround(fraction * (dates.size() - 1));
+        auto x = fraction * offsets.back();
+        auto it = std::lower_bound(offsets.begin(), offsets.end(), x);
+        if (it == offsets.end())
+            return offsets.size() - 1;
+        if (it != offsets.begin() && x - *(it - 1) < *it - x)
+            --it;
+        return static_cast<size_t>(it - offsets.begin());
+    }
 };
 inline GtkWidget *chart(GtkWidget *parent, const json &rows, const std::string &key,
-                        const std::string &title, double divisor = 1) {
+                        const std::string &title, double divisor = 1, bool calendar = false) {
     auto model = new Plot;
     model->title = title;
     for (auto &r : rows) {
-        model->dates.push_back(r.value("date", r.value("period_end", std::string())));
+        model->dates.push_back(r.value("period_end", r.value("date", std::string())));
         if (model->dates.back().empty() && r.contains("timestamp"))
             model->dates.back() = epochText(r["timestamp"]).substr(0, 10);
         model->values.push_back(r.contains(key) ? plotNumber(r[key]) / divisor : NAN);
+    }
+    if (calendar) {
+        model->calendarAxis();
+        if (model->widestGap > 7)
+            add(parent,
+                label("虚线连接相隔超过七天的观测，最长间隔 " + std::to_string(model->widestGap) +
+                          " 天。区间内未观测到的波动不计入回撤。",
+                      "muted"));
     }
     auto area = gtk_drawing_area_new();
     gtk_widget_set_size_request(area, -1, 270);
     g_object_set_data_full(
         G_OBJECT(area), "plot", model, +[](gpointer p) { delete static_cast<Plot *>(p); });
+    gtk_widget_set_has_tooltip(area, true);
+    g_signal_connect(
+        area, "query-tooltip",
+        G_CALLBACK((+[](GtkWidget *w, gint x, gint, gboolean keyboard, GtkTooltip *tip,
+                        gpointer) -> gboolean {
+            auto m = static_cast<Plot *>(g_object_get_data(G_OBJECT(w), "plot"));
+            auto width = gtk_widget_get_allocated_width(w) - 115;
+            if (keyboard || m->values.empty() || width <= 0 || x < 18 || x > width + 18)
+                return FALSE;
+            size_t i = m->nearest((x - 18.) / width);
+            if (i >= m->values.size())
+                return FALSE;
+            gtk_tooltip_set_text(
+                tip, (m->dates[i] + "    " +
+                      (std::isfinite(m->values[i]) ? quantityText(m->values[i]) : "缺失"))
+                         .c_str());
+            return TRUE;
+        })),
+        nullptr);
     g_signal_connect(
         area, "draw", G_CALLBACK((+[](GtkWidget *w, cairo_t *c, gpointer) -> gboolean {
             auto m = static_cast<Plot *>(g_object_get_data(G_OBJECT(w), "plot"));
@@ -237,11 +361,7 @@ inline GtkWidget *chart(GtkWidget *parent, const json &rows, const std::string &
             double pad = (hi - lo) * .12;
             lo -= pad;
             hi += pad;
-            auto x = [&](size_t n) {
-                return 18. + static_cast<double>(n) /
-                                 static_cast<double>(std::max<size_t>(1, m->values.size() - 1)) *
-                                 (width - 115);
-            };
+            auto x = [&](size_t n) { return 18. + m->position(n) * (width - 115); };
             auto y = [&](double v) { return 40 + (hi - v) / (hi - lo) * (height - 75); };
             for (int i = 0; i < 5; ++i) {
                 double v = lo + (hi - lo) * i / 4, py = y(v);
@@ -261,13 +381,31 @@ inline GtkWidget *chart(GtkWidget *parent, const json &rows, const std::string &
                     opened = false;
                     continue;
                 }
-                if (opened)
+                if (opened && !m->offsets.empty() && m->offsets[i] - m->offsets[i - 1] > 7) {
+                    cairo_stroke(c);
+                    cairo_save(c);
+                    const double dash[] = {4, 6};
+                    cairo_set_dash(c, dash, 2, 0);
+                    cairo_move_to(c, x(i - 1), y(m->values[i - 1]));
+                    cairo_line_to(c, x(i), y(m->values[i]));
+                    cairo_stroke(c);
+                    cairo_restore(c);
+                    cairo_move_to(c, x(i), y(m->values[i]));
+                } else if (opened)
                     cairo_line_to(c, x(i), y(m->values[i]));
                 else
                     cairo_move_to(c, x(i), y(m->values[i]));
                 opened = true;
             }
             cairo_stroke(c);
+            for (size_t i = 0; i < m->values.size(); ++i)
+                if (std::isfinite(m->values[i]) &&
+                    (m->values.size() <= 30 ||
+                     ((i == 0 || !std::isfinite(m->values[i - 1])) &&
+                      (i + 1 == m->values.size() || !std::isfinite(m->values[i + 1]))))) {
+                    cairo_arc(c, x(i), y(m->values[i]), 3, 0, 2 * G_PI);
+                    cairo_fill(c);
+                }
             cairo_set_source_rgb(c, .55, .65, .7);
             if (!m->dates.empty()) {
                 cairo_move_to(c, 18, height - 12);

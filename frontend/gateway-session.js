@@ -1,23 +1,30 @@
+export function marketReady(r) {
+  return r.authenticated === true && !r.competing && r.connected === true &&
+    r.market_ready === true && !r.initializing;
+}
 export function sessionMessage(r) {
+  if (r.login_required)
+    return {
+      kind: "pending",
+      text: "网关尚未登录或登录已过期（401）。请打开本机官方登录页并完成双重验证。",
+    };
   if (r.competing)
     return {
       kind: "warning",
       text: "检测到竞争行情会话。请在 IBKR 核对其他设备或 TWS 登录；本终端不会自动抢占。",
     };
-  if (
-    r.initializing &&
-    r.sso_valid === true &&
-    (r.market_ready === false || !r.authenticated)
-  )
+  if (r.initializing)
     return {
       kind: "initializing",
-      text: "账户登录有效，行情会话正在初始化。请等待认证完成后，再准备行情或查询标的；初始化请求返回不代表行情已可用。",
+      text: "行情会话正在初始化，等待网关确认连接和可用账户。",
     };
-  if (r.authenticated)
+  if (marketReady(r))
     return {
       kind: "success",
       text: "登录成功：行情会话已认证。可以搜索标的并准备行情。",
     };
+  if (r.authenticated)
+    return { kind: "warning", text: "行情认证已返回，但连接或账户尚未就绪。请检测状态或重新连接行情会话。" };
   if (r.sso_valid === true)
     return {
       kind: "partial",
@@ -53,8 +60,8 @@ export function createGatewayMonitor({
     lastChecked = 0,
     lastMessage = null;
   const commit = (m) => {
-    lastMessage = m;
-    display(m);
+    lastMessage = { market_authenticated: false, ...m };
+    display(lastMessage);
   };
   const clear = () => {
     if (timer !== null) cancel(timer);
@@ -106,13 +113,12 @@ export function createGatewayMonitor({
       const m = sessionMessage(r);
       lastMessage = {
         ...m,
-        market_authenticated:
-          r.authenticated === true && r.market_ready !== false,
+        market_authenticated: marketReady(r),
         checked_at: r.checked_at_ms,
         sso_checked_at: r.sso_checked_at_ms,
       };
       display(lastMessage);
-      if (r.authenticated || r.competing) watching = false;
+      if (marketReady(r) || r.competing) watching = false;
     } catch (e) {
       if (rev === revision && isCurrent())
         commit({

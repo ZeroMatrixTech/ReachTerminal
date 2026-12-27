@@ -1,5 +1,6 @@
 #pragma once
 #include "imports.hpp"
+#include "references.hpp"
 #include <ctime>
 namespace reach {
 inline int64_t epoch_ms() {
@@ -29,7 +30,7 @@ inline std::string worldbank_url(const std::string &country, const std::string &
 }
 inline std::string public_fetch(const std::string &mode, const std::string &url) {
     require(mode == "user", "External public data fetch disabled outside user workspace");
-    require(url == "https://www.federalreserve.gov/feeds/press_all.xml" ||
+    require(fred_endpoint(url) || url == "https://www.federalreserve.gov/feeds/press_all.xml" ||
                 std::regex_match(
                     url, std::regex("https://api\\.worldbank\\.org/v2/country/"
                                     "(USA|CHN|DEU|JPN|GBR|HKG|FRA|IND|BRA|AUS)/indicator/"
@@ -45,8 +46,12 @@ inline std::string public_fetch(const std::string &mode, const std::string &url)
     curl_easy_setopt(c.get(), CURLOPT_PROTOCOLS_STR, "https");
     curl_easy_setopt(c.get(), CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(c.get(), CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(c.get(), CURLOPT_TIMEOUT, 20L);
-    curl_easy_setopt(c.get(), CURLOPT_USERAGENT, "ReachTerminal/0.1.0 public research");
+    curl_easy_setopt(c.get(), CURLOPT_TIMEOUT, fred_endpoint(url) ? 14L : 20L);
+    std::string agent =
+        fred_endpoint(url) ? "libcurl/" + std::string(curl_version_info(CURLVERSION_NOW)->version) +
+                                 " ReachTerminal/0.1.0"
+                           : "ReachTerminal/0.1.0 public research";
+    curl_easy_setopt(c.get(), CURLOPT_USERAGENT, agent.c_str());
     curl_easy_setopt(
         c.get(), CURLOPT_WRITEFUNCTION, +[](char *p, size_t a, size_t b, void *u) -> size_t {
             auto &s = *static_cast<std::string *>(u);

@@ -8,7 +8,11 @@ const check = (x) => {
   assert.ok(x);
   checks++;
 };
-check(sessionMessage({ authenticated: true }).kind === "success");
+const ready = { authenticated: true, connected: true, market_ready: true };
+check(sessionMessage({login_required:true,upstream_status:401}).kind === "pending");
+check(sessionMessage(ready).kind === "success");
+check(sessionMessage({ authenticated:true }).kind !== "success");
+check(sessionMessage({ authenticated:true, connected:true }).kind !== "success");
 check(
   sessionMessage({ sso_valid: true, authenticated: false }).kind === "partial",
 );
@@ -118,7 +122,7 @@ check(
 );
 check(
   sessionMessage({ initializing: true, authenticated: true }).kind ===
-    "success",
+    "initializing",
 );
 console.log("2 warm-up state checks passed");
 check(
@@ -130,3 +134,23 @@ check(
   }).kind === "initializing",
 );
 console.log("1 account-bootstrap readiness check passed");
+const waiting = { authenticated: true, connected: true, initializing: true, market_ready: false };
+display = [];
+tasks = [];
+monitor.start();
+resolve(waiting);
+await flush();
+check(display.at(-1).market_authenticated === false && display.at(-1).kind === "initializing");
+check(tasks.length === 1 && tasks[0].ms === 5000);
+tasks.shift().f();
+resolve({ authenticated: true, connected: true, market_ready: true });
+await flush();
+check(display.at(-1).market_authenticated === true && tasks.length === 0);
+for (const state of [{competing:true}, {connected:false}, {market_ready:false}]) {
+  const idle = monitor.check();
+  resolve({...ready, ...state});
+  await idle;
+  check(!display.at(-1).market_authenticated && display.at(-1).kind !== "success");
+}
+monitor.stop();
+console.log("6 session readiness and polling checks passed");

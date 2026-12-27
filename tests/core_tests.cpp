@@ -146,6 +146,41 @@ int main() {
         near(spl["positions"][0]["quantity"], 15, "split quantity");
         near(spl["positions"][0]["cost_local"], 750, "split leaves aggregate basis");
         near(spl["realized_base"], 50, "split sale realized");
+        auto staleSplit =
+            merge_data(split, {{"quotes", json::array({quote("2024-01-01", "100")})}});
+        auto exDate = portfolio(staleSplit, "2024-01-02", true);
+        check(!exDate["complete"].get<bool>() && exDate["nav"].is_null() &&
+                  exDate["positions"][0]["market_value_base"].is_null(),
+              "pre-split close must not price post-split shares");
+        check(exDate["currency_exposure"]["USD"].is_null() &&
+                  exDate["sector_exposure"]["Industrials"].is_null() &&
+                  exDate["strategies"][0]["market_value_base"].is_null(),
+              "unpriced shares do not create zero exposure");
+        auto priced =
+            merge_data(staleSplit, {{"quotes", json::array({quote("2024-01-02", "50")})}});
+        near(portfolio(priced, "2024-01-02")["market_value"], 1000, "fresh split-date close");
+        auto fxOnly =
+            setup({{"cashflows", json::array({cash("eu", "2024-01-01", "100", "deposit", "EUR")})},
+                   {"fx", json::array({rate("2024-01-01", "1.2"), rate("2024-01-02", "1.08")})}});
+        auto fxCurve = portfolio(fxOnly, "2024-01-02", true);
+        check(fxCurve["curve"].size() == 2, "FX-only dates revalue foreign cash");
+        near(fxCurve["curve"].back()["return_index"], 90, "FX-only return");
+        near(fxCurve["max_drawdown"], -.1, "FX-only drawdown");
+        auto gap = portfolio(fxOnly, "2024-01-10", true);
+        check(gap["curve"].back()["date"] == "2024-01-10" && gap["max_drawdown"].is_null(),
+              "expired as-of FX breaks performance chain");
+        auto zeroLeg = leg1;
+        zeroLeg["amount"] = "0";
+        rejects([&] { merge_data(empty_data(), {{"cashflows", json::array({zeroLeg, leg2})}}); },
+                "zero is not the opposite leg of a currency exchange");
+        auto roundtrip =
+            setup({{"cashflows", json::array({cash("d", "2024-01-01", "100"),
+                                              cash("w", "2024-01-02", "-100", "withdrawal"),
+                                              cash("d2", "2024-01-03", "100")})}});
+        auto afterZero = portfolio(roundtrip, "2024-01-03", true);
+        check(afterZero["curve"].back()["return_index"].is_null() &&
+                  afterZero["max_drawdown"].is_null(),
+              "cannot carry returns across a zero denominator");
         auto cashonly =
             setup({{"cashflows", json::array({cash("d", "2024-01-01", "10000"),
                                               cash("w", "2024-05-01", "-3000", "withdrawal"),
@@ -171,6 +206,111 @@ int main() {
             {"net_debt", 0.0},        {"shares", 10.0}, {"years", 5}, {"currency", "USD"},
             {"sector", "Industrials"}};
         near(dcf(a)["per_share"], 100, "perpetuity DCF independent closed form");
+        auto grid = dcf_grid(a);
+        near(grid["rows"][1]["per_share"][1], 100, "grid uses base DCF");
+        near(grid["rows"][0]["per_share"][1], 10 / .09, "grid WACC shift");
+        auto edge = a;
+        edge["wacc"] = 1.;
+        check(dcf_grid(edge)["rows"][2]["per_share"][1].is_null(),
+              "invalid adjacent WACC leaves base available");
+        edge["years"] = 4294967301LL;
+        rejects([&] { dcf(edge); }, "reject wrapped projection period");
+        auto missingDividend =
+            setup({{"cashflows", json::array({cash("e", "2024-01-01", "1", "dividend", "EUR")})},
+                   {"fx", json::array({rate("2024-01-02", "1.1")})}});
+        auto incomeView = portfolio(missingDividend, "2024-01-02");
+        check(!incomeView["complete"].get<bool>() && incomeView["strategies"].size() == 1 &&
+                  incomeView["strategies"][0]["income_base"].is_null(),
+              "missing dividend FX visible in income-only strategy");
+        auto many = setup({{"cashflows", json::array({cash("d", "2020-01-01", "100")})}});
+        for (int i = 0; i < 2001; ++i) {
+            std::ostringstream d;
+            d << std::chrono::year_month_day(date("2020-01-02") + std::chrono::days(i));
+            many["cashflows"].push_back(cash("i" + std::to_string(i), d.str(), "1", "interest"));
+        }
+        auto limited = portfolio(many, "2026-01-01", true);
+        check(limited["nav"] == 2101 && limited["curve"].size() == 2003 &&
+                  limited["max_drawdown"] == 0 && limited["curve"].back()["nav"] == 2101,
+              "large history retains current valuation and full curve");
+        auto longRun = limited.at("performance").at("ranges").at(0);
+        near(longRun["cumulative"], 20.01, "2001 cash income events linked once");
+        near(longRun["annualized"], std::pow(21.01, 365. / 2192.) - 1,
+             "ACT/365 uses elapsed calendar days");
+        auto decade = setup({{"cashflows", json::array({cash("start", "2015-12-31", "100")})}});
+        for (int year = 2016; year <= 2025; ++year)
+            decade["cashflows"].push_back(cash("i" + std::to_string(year),
+                                               std::to_string(year) + "-12-31", "10", "interest"));
+        auto horizon = portfolio(decade, "2025-12-31", true).at("performance");
+        auto &ranges = horizon.at("ranges");
+        check(ranges.size() == 6 && ranges.at(5).at("label") == "10Y" &&
+                  horizon.at("years").size() == 11,
+              "full ten year history, rolling and YTD windows");
+        for (size_t i = 2; i < ranges.size(); ++i) {
+            double base = 200 - 10 * std::stoi(str(ranges.at(i), "label"));
+            near(ranges.at(i).at("cumulative"), 200 / base - 1,
+                 "rolling window starts at its own close");
+        }
+        check(anniversary("2024-02-29", -1) == "2023-02-28", "leap anniversary clips to month end");
+        std::vector<Observation> isolated{{"2023-12-23", 80, 0, false},
+                                          {"2024-01-05", NAN, 0, false},
+                                          {"2024-12-31", 100, 0, false},
+                                          {"2025-01-02", 110, 0, false}};
+        json incomplete = {{"warnings", json::array()}};
+        summarize_performance(incomplete, isolated);
+        auto &windows = incomplete.at("performance").at("ranges");
+        check(windows.at(0)["cumulative"].is_null() &&
+                  windows.at(0)["break_date"] == "2024-01-05" && windows.size() == 2 &&
+                  windows.at(1)["label"] == "YTD",
+              "no gap bridging or stale one year anchor");
+        near(windows.at(1)["cumulative"], .1, "an independent post-gap window is still valid");
+        auto cashout =
+            setup({{"cashflows", json::array({cash("dep", "2024-01-01", "100"),
+                                              cash("w", "2024-01-02", "-20", "withdrawal"),
+                                              cash("gain", "2024-01-02", "8", "interest")})}});
+        auto wc = portfolio(cashout, "2024-01-02", true);
+        near(wc["curve"].back()["return_index"], 108, "withdrawal excluded from portfolio return");
+        near(wc["curve"].back()["factor"], 1.08,
+             "desktop receives flow-adjusted observation factor");
+        check(wc["performance"]["ranges"][0]["annualized"].is_null(),
+              "short window has no annualized rate");
+        auto cross = setup(
+            {{"cashflows", json::array({cash("dep", "2023-12-30", "100")})},
+             {"trades", json::array({trade("x", "2023-12-30", "1", "100")})},
+             {"quotes", json::array({quote("2023-12-30", "100"), quote("2023-12-31", "110"),
+                                     quote("2024-01-01", "99"), quote("2024-01-02", "108")})}});
+        auto crossP = portfolio(cross, "2024-01-02", true);
+        auto crossR = crossP["performance"];
+        near(crossR["ranges"][0]["cumulative"], .08, "total return across year boundary");
+        near(crossR["years"][1]["cumulative"], 108. / 110 - 1,
+             "year uses last close from previous year");
+        near(crossR["ranges"][1]["cumulative"], 108. / 110 - 1, "YTD anchor");
+        near(crossP["max_drawdown"], -.1, "peak-to-trough drawdown");
+        check(crossR["ranges"][0]["peak"] == "2023-12-31" &&
+                  crossR["ranges"][0]["trough"] == "2024-01-01",
+              "peak and trough dates");
+        auto beforeMark = setup({{"cashflows", json::array({cash("d", "2022-01-04", "100")})},
+                                 {"trades", json::array({trade("x", "2022-01-04", "1", "100")})},
+                                 {"quotes", json::array({quote("2022-01-01", "101")})}});
+        auto older = portfolio(beforeMark, "2022-01-10", true);
+        check(older["curve"].size() == 2 && older["curve"][0]["nav"] == 101 &&
+                  older["performance"]["ranges"][0]["stale_days"] == 1,
+              "carry-in quote and stale observation warning");
+        for (const auto *ledger : {&cross, &cashout, &priced, &staleSplit, &d, &e, &fxOnly,
+                                   &missingDividend, &beforeMark}) {
+            auto series = portfolio(*ledger, "2024-04-04", true);
+            for (const auto &point : series.at("curve")) {
+                auto standalone = portfolio(*ledger, str(point, "date"));
+                for (auto key : {"nav", "pnl"}) {
+                    const auto &wanted =
+                        standalone.at(std::string(key) == "nav" ? "nav" : "economic_pnl");
+                    if (wanted.is_null())
+                        check(point.at(key).is_null(), "missing day cannot be backfilled");
+                    else
+                        near(point.at(key), wanted,
+                             "incremental replay agrees with independent daily mark");
+                }
+            }
+        }
         auto invalid = a;
         invalid["terminal_growth"] = .1;
         rejects([&] { dcf(invalid); }, "terminal WACC constraint");
@@ -212,7 +352,87 @@ int main() {
              after = fundamentals(fd, "I", "2023-07-01");
         near(number(dec(before["selected"][0], "value")), 100, "point-in-time original");
         near(number(dec(after["selected"][0], "value")), 95, "restatement after disclosure");
+        auto filings = fd["facts"];
+        auto make_fact = [&](std::string code, std::string id, std::string unit, std::string kind,
+                             std::string start, std::string end, std::string filed,
+                             std::string value, int priority = 1) {
+            auto f = filings.at(0);
+            f["concept"] = code;
+            f["id"] = id;
+            f["unit"] = unit;
+            f["period_kind"] = kind;
+            f["period_start"] = start;
+            f["period_end"] = end;
+            f["filed"] = filed;
+            f["value"] = value;
+            f["priority"] = priority;
+            validate("facts", f);
+            filings.push_back(f);
+        };
+        make_fact("assets", "bs", "USD", "instant", "", "2022-12-31", "2023-02-15", "300");
+        make_fact("assets", "bsQ", "USD", "instant", "", "2023-03-31", "2023-04-04", "310");
+        make_fact("assets", "currency", "EUR", "instant", "", "2022-12-31", "2023-03-02", "999");
+        make_fact("revenue", "same-day", "USD", "annual", "2022-01-01", "2022-12-31", "2023-06-01",
+                  "900", 50);
+        make_fact("operating_cashflow", "ytd", "USD", "other", "2022-01-01", "2022-09-30",
+                  "2022-11-01", "75");
+        make_fact("operating_cashflow", "flow", "USD", "annual", "2022-01-01", "2022-12-31",
+                  "2023-02-15", "52");
+        make_fact("revenue", "q", "USD", "quarter", "2023-01-01", "2023-03-31", "2023-04-04", "29");
+        auto original = financial_statements(filings, "USD", "2023-03-01");
+        auto statements = financial_statements(filings, "USD", "2023-07-01");
+        auto cell = [](const json &sheet, const std::string &key, size_t i = 0) {
+            for (const auto &row : sheet)
+                if (row.at("concept") == key)
+                    return row.at("cells").at(i);
+            throw std::runtime_error("missing statement row");
+        };
+        const auto &fy = statements["annual"]["sheets"], &qtr = statements["quarter"]["sheets"];
+        near(number(dec(cell(original.at("annual").at("sheets").at("income"), "revenue"), "value")),
+             100, "no amendment leakage");
+        auto amended = cell(fy.at("income"), "revenue");
+        check(dec(amended, "value") == 95 * scale && amended["form"] == "10-K/A",
+              "as-of first, then mapping priority");
+        check(cell(fy.at("balance"), "assets")["id"] == "bs" &&
+                  cell(qtr.at("balance"), "assets")["id"] == "bsQ",
+              "instant at matching date and listing currency only");
+        check(cell(fy.at("cashflow"), "operating_cashflow")["id"] == "flow" &&
+                  cell(qtr.at("cashflow"), "operating_cashflow").is_null(),
+              "YTD cash flow is not a quarter");
+        check(statements["instant"]["periods"].size() == 2 &&
+                  original["instant"]["periods"].size() == 1,
+              "instant-only reporting dates respect cutoff");
+        make_fact("revenue", "fyJan", "USD", "annual", "2023-02-01", "2024-01-31", "2024-03-01",
+                  "400");
+        make_fact("operating_cashflow", "different-start", "USD", "annual", "2023-02-02",
+                  "2024-01-31", "2024-03-01", "55");
+        auto feb = financial_statements(filings, "USD", "2024-03-01");
+        check(feb["annual"]["periods"].size() == 3 &&
+                  feb["annual"]["periods"][0]["end"] == "2024-01-31" &&
+                  cell(feb["annual"]["sheets"]["income"], "revenue").is_null(),
+              "noncalendar year and unmatched starts retained separately");
         check(before["history"].size() == 2, "annual and quarter history separate");
+        check(before.at("annual_series").size() == 1 &&
+                  before["annual_series"][0]["values"].size() == 1,
+              "quarter excluded from cross-year comparison");
+        near(number(dec(after["annual_series"][0]["values"][0], "value")), 95,
+             "amendment replaces previous annual value");
+        auto years = fd;
+        auto first = years["facts"][0];
+        first["period_start"] = "2021-01-01";
+        first["period_end"] = "2021-12-31";
+        first["id"] = "previous";
+        first["period_kind"] = "annual";
+        years["facts"].push_back(first);
+        first["unit"] = "EUR";
+        first["id"] = "foreign";
+        years["facts"].push_back(first);
+        auto series = fundamentals(years, "I", "2023-07-01")["annual_series"];
+        check(series.size() == 2 && series[1]["unit"] == "USD" && series[1]["values"].size() == 2 &&
+                  series[1]["values"][0]["period_end"] == "2021-12-31",
+              "yearly facts ordered and units separate");
+        first["priority"] = 4294967296LL;
+        rejects([&] { validate("facts", first); }, "mapping priority overflow rejected");
         check(fundamentals(fd, "I", "2023-01-01")["selected"].empty(),
               "no future financial leakage");
         auto wrong = sb;
@@ -226,6 +446,10 @@ int main() {
         std::string xml =
             R"(<FlexQueryResponse><FlexStatements><FlexStatement accountId="A" toDate="20240331"><Trades><Trade assetCategory="STK" levelOfDetail="EXECUTION" conid="123" symbol="TEST" currency="USD" listingExchange="XNAS" tradeID="1" tradeDate="20240101" dateTime="20240101;100000" quantity="10" buySell="BUY" tradePrice="100" ibCommission="-1" ibCommissionCurrency="USD"/></Trades><CashTransactions><CashTransaction transactionID="2" type="Deposits/Withdrawals" amount="2000" currency="USD" dateTime="20240101;090000"/></CashTransactions><OpenPositions><OpenPosition levelOfDetail="SUMMARY" assetCategory="STK" conid="123" currency="USD" position="10"/></OpenPositions><CashReport><CashReportCurrency currency="USD" endingCash="999"/></CashReport></FlexStatement></FlexStatements></FlexQueryResponse>)";
         auto flex = flex_import(xml);
+        rejects([&] { flex_import(xml, "user"); }, "sample XML never reaches real workspace");
+        rejects([&] { user_batch("user", flex); }, "sample JSON never reaches real workspace");
+        rejects([] { flex_account("test", "U0000000"); }, "non-test account blocked in tests");
+        rejects([] { flex_account("user", "DU0000000"); }, "paper user account rejected");
         check(flex["trades"].size() == 1 && flex["cashflows"].size() == 1 &&
                   flex["reconciliations"].size() == 2,
               "Flex supported sections");
@@ -268,6 +492,13 @@ int main() {
                            {"4. close", "11.0000"},
                            {"5. volume", "100"}}}}}};
             auto daily = alpha_daily_import(av, instrument());
+            auto legacy = instrument();
+            legacy["country"] = "USA";
+            check(alpha_daily_import(av, legacy) == daily,
+                  "legacy US desktop registrations supported");
+            legacy["country"] = "CA";
+            rejects([&] { alpha_daily_import(av, legacy); },
+                    "USD listings outside US remain excluded");
             check(daily["bars"].size() == 1 && daily["quotes"].size() == 1,
                   "raw daily maps bar and valuation quote");
             check(daily["quotes"][0]["price"] == "11" && daily["quotes"][0]["status"] == "eod",
@@ -315,6 +546,7 @@ int main() {
             rejects([] { ibkr_settings({{"port", 5000}, {"url", "https://external.test"}}); },
                     "Gateway cannot target external hosts");
             rejects([] { ibkr_settings({{"port", 80}}); }, "Gateway privileged ports rejected");
+            rejects([] { ibkr_settings({{"port", 4294972296LL}}); }, "Gateway port cannot wrap");
             rejects(
                 [] { ibkr_settings({{"port", 5000}, {"ca_pem", "-----BEGIN PRIVATE KEY-----"}}); },
                 "Private keys rejected");
@@ -362,7 +594,8 @@ int main() {
                     "test runtime cannot open user database");
             rejects([] { workspace_environment("user", "reachterminal_test_unit"); },
                     "user runtime cannot open test database");
-            rejects([]{workspace_environment("user","reachterminal_demo_fixture");},"user runtime cannot open demo database");
+            rejects([] { workspace_environment("user", "reachterminal_demo_fixture"); },
+                    "user runtime cannot open demo database");
             rejects([] { gateway_environment("test", 5000); },
                     "test runtime cannot reach real Gateway");
             rejects([] { gateway_environment("user", 5001); },
@@ -372,6 +605,20 @@ int main() {
             rejects(
                 [] { user_batch("user", {{"instruments", json::array({{{"id", "demo:fake"}}})}}); },
                 "user workspace rejects synthetic demo batch");
+            rejects(
+                [] {
+                    user_batch(
+                        "user",
+                        {{"macro_observations",
+                          json::array({{{"id", "fixture"}, {"source", "Synthetic test"}}})}});
+                },
+                "user workspace rejects explicit test sources");
+            rejects(
+                [] {
+                    user_batch("user", {{"quotes",
+                                         json::array({{{"id", "fixture"}, {"status", "demo"}}})}});
+                },
+                "user workspace rejects demo market status");
         }
         std::cout << json({{"ok", true}, {"checks", checks}}).dump() << '\n';
         return 0;

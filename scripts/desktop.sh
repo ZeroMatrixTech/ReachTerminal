@@ -5,27 +5,32 @@ export LD_LIBRARY_PATH="$repo_dir/.local/deps/usr/lib/x86_64-linux-gnu${LD_LIBRA
 export REACH_PORT="${REACH_PORT:-8788}"
 export REACH_DESKTOP_PORT="$REACH_PORT"
 export REACH_ENV=user
-if [[ ! -x "$repo_dir/build/reachterminal-desktop" ]]; then
-  echo "请先编译 reachterminal-desktop（需要 GTK 3 开发库）。" >&2
+desktop="$repo_dir/build/reachterminal-desktop"
+if [[ ! -x "$desktop" || ! -x "$repo_dir/build/reachterminal" ]] ||
+   [[ -n "$(find "$repo_dir"/{desktop,CMakeLists.txt} -type f -newer "$desktop" -print -quit)" ]] ||
+   [[ -n "$(find "$repo_dir"/{backend,frontend,db,CMakeLists.txt,scripts/embed_assets.py} -type f -newer "$repo_dir/build/reachterminal" -print -quit)" ]]; then
+  "$repo_dir/scripts/dev.sh" --build-only
+fi
+if [[ ! -x "$desktop" ]]; then
+  echo "请安装 GTK 3 开发库并启用 REACH_BUILD_DESKTOP 后重新编译。" >&2
   exit 1
 fi
-health() {
-  python3 - "$REACH_PORT" <<'PYHEALTH'
-import json,sys,urllib.request
-try:
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open('http://127.0.0.1:'+str(int(sys.argv[1]))+'/api/health',timeout=2) as f:
-        data=json.load(f)
-    sys.exit(0 if data.get('environment')=='user' else 2)
-except Exception: sys.exit(1)
-PYHEALTH
-}
+health() { env -u REACH_DATABASE_URL -u REACH_ALPHA_API_KEY -u REACH_SEC_USER_AGENT -u PGPASSWORD "$desktop" --check-backend >/dev/null 2>&1; }
 backend_pid=""
 cleanup() { if [[ -n "$backend_pid" ]]; then kill "$backend_pid" 2>/dev/null || true; wait "$backend_pid" 2>/dev/null || true; fi; }
 trap cleanup EXIT INT TERM
 if health; then :; else
-  status=$?
-  if [[ "$status" == 2 ]]; then echo "该端口属于测试环境，拒绝连接。" >&2; exit 1; fi
+  # An occupied port must never cause a second workspace to be initialized.
+  python3 - "$REACH_PORT" <<'PYPORT'
+import re,socket,sys
+port=sys.argv[1]
+if not re.fullmatch(r"[1-9][0-9]{0,4}",port) or int(port)>65535:
+    sys.exit("无效的本机端口")
+with socket.socket() as sock:
+    sock.settimeout(1)
+    if sock.connect_ex(("127.0.0.1",int(port))) == 0:
+        sys.exit("端口已占用，工作区或接口版本不匹配。请先核对环境并重启旧服务。")
+PYPORT
   mkdir -p "$repo_dir/.local"
   (umask 077; exec "$repo_dir/scripts/live.sh") >"$repo_dir/.local/desktop-backend.log" 2>&1 &
   backend_pid=$!
@@ -37,4 +42,5 @@ if health; then :; else
   done
   if [[ "$ready" != true ]]; then echo "本地服务未就绪，请查看 .local/desktop-backend.log。" >&2; exit 1; fi
 fi
-"$repo_dir/build/reachterminal-desktop"
+unset REACH_DATABASE_URL REACH_ALPHA_API_KEY REACH_SEC_USER_AGENT PGPASSWORD
+"$desktop"

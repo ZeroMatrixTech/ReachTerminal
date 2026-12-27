@@ -20,8 +20,8 @@ inline json ibkr_settings(const json &v) {
         require(it.key() == "port" || it.key() == "ca_pem",
                 "Only port and certificate are accepted; Gateway uses browser login, not API keys");
     require(v.contains("port") && v["port"].is_number_integer(), "Gateway port required");
+    require(v["port"] >= 1024 && v["port"] <= 65535, "Invalid Gateway port");
     int port = v["port"].get<int>();
-    require(port >= 1024 && port <= 65535, "Invalid Gateway port");
     auto pem = v.value("ca_pem", std::string());
     require(pem.size() <= 65536 &&
                 (pem.empty() || (pem.starts_with("-----BEGIN CERTIFICATE-----") &&
@@ -131,7 +131,14 @@ inline std::string ibkr_http_error(const std::string &path, long status, const s
         reason = "IBKR 请求频率超限，请稍后重试";
     return "IBKR " + endpoint + "（HTTP " + std::to_string(status) + "）：" + reason;
 }
+inline bool market_ready(const json &status, bool accounts_ready) {
+    return accounts_ready && status.value("authenticated", false) &&
+           status.value("connected", false) && !status.value("competing", false);
+}
 class Ibkr {
+    struct LoginRequired : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
     json config = {{"port", 5000}, {"ca_pem", ""}};
     std::string file, device, mode;
     bool configured = false;
@@ -146,6 +153,10 @@ class Ibkr {
     std::chrono::steady_clock::time_point last_sso{};
     json account_cache = json::object();
     std::map<std::string, std::chrono::steady_clock::time_point> margin_times;
+    void invalidate_market() {
+        prepared = false;
+        market_accounts_ready = false;
+    }
     void reset() {
         market_init_until = {};
         market_accounts_ready = false;
@@ -174,9 +185,10 @@ class Ibkr {
         reset();
     }
     json accounts() {
+        account_cache = json::object();
         auto raw = request("/portfolio/accounts");
         require(raw.is_array() && raw.size() <= 100, "Invalid account list");
-        account_cache = json::object();
+        json next = json::object();
         json rows = json::array();
         for (auto &r : raw) {
             auto a = r.value("accountId", r.value("id", std::string()));
@@ -185,9 +197,10 @@ class Ibkr {
             json row = {{"id", a},
                         {"currency", r.value("currency", json(nullptr))},
                         {"tradingType", r.value("tradingType", json(nullptr))}};
-            account_cache[a] = row;
+            next[a] = row;
             rows.push_back(row);
         }
+        account_cache = std::move(next);
         return rows;
     }
     json margin(const std::string &a) {
@@ -260,8 +273,9 @@ class Ibkr {
                   path.starts_with("/iserver/marketdata/snapshot?conids=") ||
                   path.starts_with("/iserver/marketdata/history?conid="))),
             "IBKR endpoint prohibited");
-        require(std::chrono::steady_clock::now() - last > std::chrono::milliseconds(250),
-                "IBKR pacing: wait briefly before retrying");
+        // All Gateway calls share the broker mutex. Pace against the actual upstream
+        // call, including the final status read of a multi-step handshake.
+        std::this_thread::sleep_until(last + std::chrono::milliseconds(260));
         last = std::chrono::steady_clock::now();
         std::string url = "https://localhost:" + std::to_string(config["port"].get<int>()) +
                           "/v1/api" + path,
@@ -312,18 +326,34 @@ class Ibkr {
         curl_easy_setopt(c, CURLOPT_RESOLVE, nullptr);
         long status = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        if (code != CURLE_OK) {
+            invalidate_market();
+            account_cache = json::object();
+        }
         require(code != CURLE_PEER_FAILED_VERIFICATION,
                 "Gateway certificate is not trusted; configure its public CA certificate with "
                 "localhost SAN");
         require(code == CURLE_OK,
                 "Gateway unavailable; start Client Portal Gateway and check port/certificate");
         if (status == 401 || status == 403) {
-            prepared = false;
+            invalidate_market();
+            sso_valid = nullptr;
             account_cache = json::object();
             margin_times.clear();
+            if (status == 401 && (path == "/iserver/auth/status" || path == "/sso/validate")) {
+                market_init_until = {};
+                sso_checked = 0;
+                sso_error.clear();
+                throw LoginRequired("请在本机 IBKR 官方网关登录并完成双重验证。");
+            }
         }
         require(status >= 200 && status < 300, ibkr_http_error(path, status, body));
-        auto raw = json::parse(body);
+        auto raw = json::parse(body, nullptr, false);
+        if (raw.is_discarded()) {
+            invalidate_market();
+            account_cache = json::object();
+            throw std::runtime_error("IBKR 网关返回了无法解析的响应，请检查登录状态。");
+        }
         require(!raw.is_object() || !raw.contains("error"),
                 "IBKR returned an error or data entitlement is missing");
         return raw;
@@ -332,12 +362,16 @@ class Ibkr {
         market_accounts_ready = false;
         last_bootstrap = std::chrono::steady_clock::now();
         auto raw = request("/iserver/accounts");
-        market_accounts_ready = raw.is_object() && raw.contains("accounts") &&
-                                raw["accounts"].is_array() && !raw["accounts"].empty();
+        market_accounts_ready =
+            raw.is_object() && raw.contains("accounts") && raw["accounts"].is_array() &&
+            std::any_of(raw["accounts"].begin(), raw["accounts"].end(), [](const json &a) {
+                return a.is_string() && !a.get_ref<const std::string &>().empty();
+            });
         return market_accounts_ready;
     }
     void prepare() {
         prepared = false;
+        require(market_ready(status(), true), "行情会话未连接或存在竞争会话，请重新检测状态。");
         require(bootstrap_market(),
                 "行情尚未就绪：网关没有返回可用的行情账户；请等待认证完成后重试");
         prepared = true;
@@ -396,15 +430,23 @@ class Ibkr {
     }
     json status() {
         auto raw = request("/iserver/auth/status", true);
-        if (!raw.value("authenticated", false))
-            prepared = false;
+        if (!market_ready(raw, true)) {
+            invalidate_market();
+            account_cache = json::object();
+        }
         return {{"authenticated", raw.value("authenticated", false)},
                 {"connected", raw.value("connected", false)},
                 {"competing", raw.value("competing", false)}};
     }
     json connect_market() {
-        prepared = false;
+        invalidate_market();
+        market_init_until = {};
         auto raw = request("/iserver/auth/ssodh/init", true);
+        require(raw.is_object(), "Invalid market session response");
+        if (raw.value("competing", false))
+            return {{"requested", true},
+                    {"authenticated", raw.value("authenticated", false)},
+                    {"competing", true}};
         market_init_until = std::chrono::steady_clock::now() + std::chrono::minutes(3);
         std::this_thread::sleep_for(std::chrono::seconds(2));
         // Gateway completes the brokerage handshake through the account bootstrap.
@@ -413,38 +455,43 @@ class Ibkr {
         } catch (const std::exception &) {
             market_accounts_ready = false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(260));
-        require(raw.is_object(), "Invalid market session response");
         return {{"requested", true},
                 {"authenticated", raw.value("authenticated", false)},
                 {"competing", raw.value("competing", false)}};
     }
     json connection() {
+        try {
+            return check_connection();
+        } catch (const LoginRequired &) {
+            return {{"login_required", true},       {"upstream_status", 401},
+                    {"authenticated", false},       {"connected", false},
+                    {"competing", false},           {"initializing", false},
+                    {"market_ready", false},        {"sso_valid", nullptr},
+                    {"sso_checked_at_ms", nullptr}, {"checked_at_ms", epoch_ms()}};
+        }
+    }
+    json check_connection() {
         auto out = status();
         auto now = std::chrono::steady_clock::now();
         bool initiating = now < market_init_until;
-        if (initiating && !out["competing"].get<bool>() &&
-            (!out["authenticated"].get<bool>() || !market_accounts_ready) &&
-            now - last_bootstrap >= std::chrono::seconds(5)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(260));
+        // A pre-existing session also needs confirmation. Never infer readiness
+        // just because a previous initialization window has elapsed.
+        if (!out["competing"].get<bool>() && !market_accounts_ready &&
+            (initiating || market_ready(out, true)) &&
+            (last_bootstrap == std::chrono::steady_clock::time_point{} ||
+             now - last_bootstrap >= std::chrono::seconds(5))) {
             try {
                 bootstrap_market();
             } catch (const std::exception &) {
                 market_accounts_ready = false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(260));
             out = status();
         }
-        out["market_ready"] = out["authenticated"].get<bool>() && out["connected"].get<bool>() &&
-                              (!initiating || market_accounts_ready);
-        out["initializing"] =
-            initiating && !out["market_ready"].get<bool>() && !out["competing"].get<bool>();
         if (now - last_sso >= std::chrono::seconds(60)) {
             last_sso = now;
             sso_checked = epoch_ms();
             sso_valid = nullptr;
             sso_error.clear();
-            std::this_thread::sleep_for(std::chrono::milliseconds(260));
             try {
                 auto raw = request("/sso/validate");
                 require(raw.is_object() && raw.contains("RESULT") && raw["RESULT"].is_boolean(),
@@ -452,10 +499,18 @@ class Ibkr {
                 sso_valid = raw["RESULT"];
                 if (sso_valid == false)
                     account_cache = json::object();
+            } catch (const LoginRequired &) {
+                throw;
             } catch (const std::exception &e) {
                 sso_error = e.what();
             }
         }
+        out["login_required"] = false;
+        out["market_ready"] = market_ready(out, market_accounts_ready);
+        out["initializing"] =
+            initiating && !out["market_ready"].get<bool>() && !out["competing"].get<bool>();
+        if (out["market_ready"] == true || out["competing"] == true)
+            market_init_until = {};
         out["sso_valid"] = sso_valid;
         out["sso_error"] = sso_error;
         out["sso_checked_at_ms"] = sso_checked ? json(sso_checked) : json(nullptr);

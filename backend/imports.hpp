@@ -1,5 +1,6 @@
 #pragma once
 #include "core.hpp"
+#include "environment.hpp"
 #include <curl/curl.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -59,11 +60,29 @@ inline json sec_import(const json &raw, const std::string &instrument) {
         {"SalesRevenueNet", {"revenue", 3}},
         {"NetIncomeLoss", {"net_income", 1}},
         {"OperatingIncomeLoss", {"operating_income", 1}},
+        {"GrossProfit", {"gross_profit", 1}},
+        {"CostOfRevenue", {"cost_of_revenue", 1}},
+        {"ResearchAndDevelopmentExpense", {"research_development", 1}},
+        {"SellingGeneralAndAdministrativeExpense", {"selling_general_admin", 1}},
+        {"IncomeTaxExpenseBenefit", {"income_tax", 1}},
         {"Assets", {"assets", 1}},
+        {"AssetsCurrent", {"current_assets", 1}},
+        {"LiabilitiesCurrent", {"current_liabilities", 1}},
+        {"AccountsReceivableNetCurrent", {"receivables", 1}},
+        {"InventoryNet", {"inventory", 1}},
+        {"PropertyPlantAndEquipmentNet", {"ppe_net", 1}},
+        {"Goodwill", {"goodwill", 1}},
+        {"AccountsPayableCurrent", {"payables", 1}},
+        {"RetainedEarningsAccumulatedDeficit", {"retained_earnings", 1}},
         {"Liabilities", {"liabilities", 1}},
         {"StockholdersEquity", {"equity", 1}},
         {"CashAndCashEquivalentsAtCarryingValue", {"cash", 1}},
         {"NetCashProvidedByUsedInOperatingActivities", {"operating_cashflow", 1}},
+        {"NetCashProvidedByUsedInInvestingActivities", {"investing_cashflow", 1}},
+        {"NetCashProvidedByUsedInFinancingActivities", {"financing_cashflow", 1}},
+        {"PaymentsOfDividends", {"dividends_paid", 1}},
+        {"PaymentsForRepurchaseOfCommonStock", {"share_repurchases", 1}},
+        {"ShareBasedCompensation", {"share_based_compensation", 1}},
         {"PaymentsToAcquirePropertyPlantAndEquipment", {"capex", 1}},
         {"EarningsPerShareDiluted", {"eps_diluted", 1}},
         {"LongTermDebtCurrent", {"debt_current", 1}},
@@ -73,6 +92,7 @@ inline json sec_import(const json &raw, const std::string &instrument) {
     json out = empty_data();
     int skipped = 0;
     std::set<std::string> ids;
+    static const std::regex money_unit("[A-Z]{3}"), eps_unit("[A-Z]{3}/shares");
     for (auto taxonomy : {"us-gaap", "dei"}) {
         if (!raw["facts"].contains(taxonomy))
             continue;
@@ -87,14 +107,11 @@ inline json sec_import(const json &raw, const std::string &instrument) {
                         continue;
                     }
                     auto m = mapping.at(tag);
-                    bool instant = m.canonical == "assets" || m.canonical == "liabilities" ||
-                                   m.canonical == "equity" || m.canonical == "cash" ||
-                                   m.canonical == "shares" || m.canonical.starts_with("debt_");
-                    bool monetary = std::regex_match(unit, std::regex("[A-Z]{3}"));
-                    bool unitsok = m.canonical == "shares" ? unit == "shares"
-                                   : m.canonical == "eps_diluted"
-                                       ? std::regex_match(unit, std::regex("[A-Z]{3}/shares"))
-                                       : monetary;
+                    bool instant = balance_concepts().contains(m.canonical);
+                    bool monetary = std::regex_match(unit, money_unit);
+                    bool unitsok = m.canonical == "shares"        ? unit == "shares"
+                                   : m.canonical == "eps_diluted" ? std::regex_match(unit, eps_unit)
+                                                                  : monetary;
                     if (!unitsok || (instant && f.contains("start")) ||
                         (!instant && !f.contains("start"))) {
                         ++skipped;
@@ -151,25 +168,33 @@ inline json sec_import(const json &raw, const std::string &instrument) {
          {"document", raw}});
     return out;
 }
-inline json flex_import(const std::string &xml) {
+inline auto flex_xml(const std::string &xml) {
     require(xml.size() <= 32 * 1024 * 1024, "Flex file too large");
-    require(xml.find("<!DOCTYPE") == std::string::npos && xml.find("<!ENTITY") == std::string::npos,
+    require(xml.find('\0') == std::string::npos && xml.find("<!DOCTYPE") == std::string::npos &&
+                xml.find("<!ENTITY") == std::string::npos,
             "DTD/entities prohibited");
     auto doc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>(
         xmlReadMemory(xml.data(), static_cast<int>(xml.size()), "flex.xml", nullptr,
-                      XML_PARSE_NONET | XML_PARSE_NOBLANKS),
+                      XML_PARSE_NONET | XML_PARSE_NOBLANKS | XML_PARSE_NOERROR |
+                          XML_PARSE_NOWARNING),
         xmlFreeDoc);
     require(bool(doc), "Invalid Flex XML");
     require(!doc->intSubset && !doc->extSubset, "DTD prohibited");
+    return doc;
+}
+inline std::string flex_prop(xmlNode *n, const char *name) {
+    auto p = xmlGetProp(n, BAD_CAST name);
+    std::string s = p ? reinterpret_cast<const char *>(p) : "";
+    if (p)
+        xmlFree(p);
+    return s;
+}
+inline json flex_import(const std::string &xml, const std::string &mode = "test") {
+    auto doc = flex_xml(xml);
     json out = empty_data();
     std::set<std::string> instruments;
-    auto prop = [](xmlNode *n, const char *name) {
-        auto p = xmlGetProp(n, BAD_CAST name);
-        std::string s = p ? reinterpret_cast<const char *>(p) : "";
-        if (p)
-            xmlFree(p);
-        return s;
-    };
+    auto prop = flex_prop;
+    std::string owner;
     std::function<void(xmlNode *, std::string, std::string)> walk = [&](xmlNode *n,
                                                                         std::string account,
                                                                         std::string end) {
@@ -179,14 +204,21 @@ inline json flex_import(const std::string &xml) {
             auto scopeAccount = account, scopeEnd = end;
             std::string name = reinterpret_cast<const char *>(n->name);
             auto a = prop(n, "accountId");
-            if (!a.empty())
+            if (!a.empty()) {
+                flex_account(mode, a);
+                if (owner.empty())
+                    owner = a;
+                require(a == owner, "Expected one Flex account");
                 account = a;
+            }
+            require(name != "ChangeInNAV",
+                    "Use the multi-file daily Flex history preview for ChangeInNAV");
             if (name == "FlexStatement") {
                 auto v = prop(n, "toDate");
                 if (!v.empty())
                     end = normalized_date(v);
             }
-            if (name == "CorporateAction")
+            if (name == "CorporateAction" || name == "Transfer")
                 throw std::runtime_error("Flex corporate actions require reviewed normalized "
                                          "split/adjustment import; refusing partial accounting");
             if (name == "Trade") {
@@ -270,9 +302,9 @@ inline json flex_import(const std::string &xml) {
                 else
                     throw std::runtime_error("Unsupported Flex cash type: " + t +
                                              "; normalize explicitly rather than omit");
-                auto d = prop(n, "dateTime");
+                auto d = prop(n, "reportDate");
                 if (d.empty())
-                    d = prop(n, "reportDate");
+                    d = prop(n, "dateTime");
                 out["cashflows"].push_back({{"id", "ibkr-cash:" + account + ":" + tid},
                                             {"account", account},
                                             {"strategy", "unallocated"},
@@ -327,10 +359,11 @@ inline json flex_import(const std::string &xml) {
         for (auto &r : out[kind])
             latest = std::max(latest, str(r, "date"));
     out["raw_sources"].push_back({{"id", "flex-raw-" + hash(xml)},
+                                  {"account", owner},
                                   {"date", latest},
                                   {"source", "IBKR Flex"},
                                   {"source_url", "manual:ibkr-flex"},
-                                  {"document", xml}});
+                                  {"document", {{"format", "Activity Flex XML"}}}});
     return out;
 }
 inline std::string fetch_sec(std::string cik, const std::string &ua) {

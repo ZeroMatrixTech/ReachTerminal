@@ -14,8 +14,17 @@ class Mock(http.server.BaseHTTPRequestHandler):
   payload=json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))) or b'{}') if self.command=='POST' else {}
   if path.endswith('/ssodh/init'):assert payload=={'publish':True,'compete':False}
   if mode=='unauthorized':code=401;out={'error':'login'}
+  elif mode=='slow' and path.endswith('/auth/status'):
+   (fixture/'busy').touch()
+   for _ in range(100):
+    if (fixture/'resume').exists():break
+    time.sleep(.05)
+   out={'authenticated':True,'connected':True,'competing':False}
   elif mode=='warming' and path.endswith('/iserver/accounts'):code=400;out={'error':'init session first PRIVATE-ERROR-IDENTITY'}
   elif mode=='emptyaccounts' and path.endswith('/iserver/accounts'):out={'accounts':[]}
+  elif mode=='invalidaccounts' and path.endswith('/portfolio/accounts'):out=[{'accountId':'PARTIAL'},{'accountId':''}]
+  elif mode=='nonjson':self.send_response(200);self.end_headers();self.wfile.write(b'PRIVATE-INVALID-RESPONSE');return
+  elif mode in ['competing','disconnected'] and path.endswith('/auth/status'):out={'authenticated':True,'competing':mode=='competing','connected':mode!='disconnected'}
   elif mode=='quota':code=429;out={'error':'quota'}
   elif path.endswith('/logout'):Path(fixture/'mock-mode').write_text('logoutfail' if mode=='logoutfail' else 'loggedout');out={'status':mode!='logoutfail'}
   elif mode=='initializing' and path.endswith('/iserver/accounts'):code=400;out={'error':'init session first'}
@@ -23,6 +32,10 @@ class Mock(http.server.BaseHTTPRequestHandler):
   elif path.endswith('/ssodh/init'):out={'authenticated':True,'competing':False,'MAC':'PRIVATE-MAC'}
   elif path.endswith('/sso/validate'):out={'RESULT':mode!='loggedout','USER_NAME':'PRIVATE-SSO','USER_ID':123456}
   elif path.endswith('/auth/status'):out={'authenticated':mode not in ['loggedout','readonly'],'connected':True,'competing':False,'MAC':'PRIVATE-MAC'}
+  elif mode=='desktop' and path.endswith('/portfolio/accounts'):
+   out=[{'accountId':account,'currency':'USD','tradingType':'PM'} for account in ('TEST_PREVIOUS','TEST_ONLY')]
+  elif mode=='desktop' and path.endswith('/TEST_PREVIOUS/summary'):
+   out={k:{'amount':v,'currency':'USD','isNull':False,'timestamp':int(time.time()*1000)} for k,v in {'netliquidation':2000,'excessliquidity':1500}.items()}
   elif path.endswith('/portfolio/accounts'):out=[{'accountId':'TEST_ONLY','currency':'USD','tradingType':'PM','accountAlias':'PRIVATE-ALIAS'}]
   elif path.endswith('/TEST_ONLY/summary'):out={k:{'amount':v,'currency':'USD','isNull':False,'timestamp':int(time.time()*1000)} for k,v in {'netliquidation':100000,'excessliquidity':5000,'maintmarginreq':20000}.items()}
   elif path.endswith('/accounts'):out={'accounts':['PRIVATE-ACCOUNT']}

@@ -17,6 +17,14 @@ if [[ -d "$deps/usr" ]]; then
     "-DLIBXML2_LIBRARY=/usr/lib/x86_64-linux-gnu/libxml2.so.16"
     "-DLIBXML2_INCLUDE_DIR=$deps/usr/include/libxml2")
 fi
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--build-only" ) ]]; then
+  echo "Usage: scripts/dev.sh [--build-only]" >&2
+  exit 1
+fi
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${cmake_args[@]}"
+cmake --build build -j "${REACH_BUILD_JOBS:-2}"
+ctest --test-dir build --output-on-failure
+if [[ "${1:-}" == "--build-only" ]]; then exit 0; fi
 if [[ -z "${REACH_DATABASE_URL:-}" ]]; then
   pg_bin="${REACH_PG_BIN:-}"
   if [[ -z "$pg_bin" ]]; then
@@ -38,8 +46,5 @@ if [[ -z "${REACH_DATABASE_URL:-}" ]]; then
     "$pg_bin/createdb" -h "$repo_dir/.local/socket" -p "$pg_port" "$db_name"
   fi
 fi
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${cmake_args[@]}"
-cmake --build build -j "${REACH_BUILD_JOBS:-2}"
-ctest --test-dir build --output-on-failure
 export REACH_ROOT="$repo_dir"
 exec ./build/reachterminal serve

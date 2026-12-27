@@ -143,9 +143,10 @@ export async function releasePage(ctx) {
         f = $("#hedge-form");
       f.elements.title.value = m.title;
       f.elements.currency.value = m.assumptions.currency;
-      f.elements.shock.value = m.assumptions.scenario.spot * 100;
-      f.elements.volshock.value = m.assumptions.scenario.volatility * 100;
-      f.elements.days.value = m.assumptions.scenario.days;
+      const scenario = m.assumptions.scenario ?? m.result.scenario;
+      f.elements.shock.value = scenario.spot * 100;
+      f.elements.volshock.value = scenario.volatility * 100;
+      f.elements.days.value = scenario.days;
       $("#hedge-rows").replaceChildren();
       m.assumptions.positions.forEach(add);
       show(m.result);
@@ -266,11 +267,20 @@ export async function releasePage(ctx) {
         `<div class="panel-body"><p class="help">先在数据中心登录本机网关。账户与保证金只在当前页面读取，不存入研究数据库，不参与内部模型估算。</p><button id="margin-accounts" class="primary">读取本机账户列表</button><form id="margin-form" class="form-grid section-gap"><label>账户<select name="account" required><option value="">请先读取账户</option></select></label><div><button>读取保证金</button></div></form><p class="help">最短刷新间隔 10 秒；券商时间戳超过 120 秒会标记为过期。10% 剩余流动性比例仅为本地提醒阈值。</p></div>`,
       ) +
       `<div id="margin-result" class="section-gap"></div>`;
+    let revision = 0;
+    const accounts = $("#margin-form").elements.account;
+    accounts.onchange = () => {
+      revision++;
+      $("#margin-result").replaceChildren();
+    };
     $("#margin-accounts").onclick = async () => {
+      const rev = ++revision;
+      accounts.replaceChildren();
+      $("#margin-result").replaceChildren();
       try {
         const rows = await post("/api/ibkr/accounts", {});
-        if (!generationValid()) return;
-        $("#margin-form").elements.account.innerHTML = rows
+        if (!generationValid() || rev !== revision) return;
+        accounts.innerHTML = rows
           .map(
             (a) =>
               `<option value="${E(a.id)}">${E(a.id)} · ${E(a.currency || "币种未知")}</option>`,
@@ -282,12 +292,16 @@ export async function releasePage(ctx) {
     };
     $("#margin-form").onsubmit = async (e) => {
       e.preventDefault();
+      const rev = ++revision;
+      const account = accounts.value;
+      if (!account) return;
       $("#margin-result").textContent = "正在读取券商保证金…";
       try {
         const r = await post("/api/ibkr/margin", {
-          account: e.target.elements.account.value,
+          account,
         });
-        if (!generationValid()) return;
+        if (!generationValid() || rev !== revision || account !== accounts.value) return;
+        if (r.account !== account) throw new Error("请重新读取账户列表");
         const status = {
           unknown: "数据不足 / 状态未知",
           critical: "剩余流动性不足",
@@ -295,11 +309,11 @@ export async function releasePage(ctx) {
           "low-buffer": "流动性缓冲偏低",
         };
         $("#margin-result").innerHTML = panel(
-          status[r.status] || "未知状态",
+          E(account) + " · " + (status[r.status] || "未知状态"),
           `<div class="panel-body"><p>剩余流动性 / 净清算值：${r.liquidity_ratio == null ? "—" : F(r.liquidity_ratio * 100) + "%"} · 读取时间 ${E(new Date(r.retrieved_at_ms).toLocaleString())}</p><div class="table-wrap"><table><thead><tr><th>券商字段</th><th>值</th><th>币种</th><th>券商更新时间</th><th>时效</th></tr></thead><tbody>${r.fields.map((v) => `<tr><td>${E(v.label)}</td><td>${F(v.value)}</td><td>${E(v.currency || "未知")}</td><td>${v.broker_timestamp ? E(new Date(v.broker_timestamp).toLocaleString()) : "未知"}</td><td>${v.stale ? "过期 / 未知" : "近期"}</td></tr>`).join("")}</tbody></table></div><p class="help">使用券商汇总值，不叠加证券及商品分项。账户购买力不等于现金；本页不能推导强平价格。</p></div>`,
         );
       } catch (e) {
-        if (generationValid()) {
+        if (generationValid() && rev === revision) {
           $("#margin-result").textContent = "本次读取失败；保证金状态未知。";
           toast(e.message, true);
         }

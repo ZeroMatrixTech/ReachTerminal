@@ -1,10 +1,14 @@
 #pragma once
 #include "imports.hpp"
 namespace reach {
+inline bool supports_alpha_daily(const json &ins) {
+    const auto country = str(ins, "country");
+    // The original native registration form used the three-letter code.
+    return (country == "US" || country == "USA") && str(ins, "currency") == "USD";
+}
 // Raw daily closes only: adjusted series must never price acquisition lots.
 inline json alpha_daily_import(const json &raw, const json &ins) {
-    require(str(ins, "country") == "US" && str(ins, "currency") == "USD",
-            "Alpha daily v1 supports US/USD equities only");
+    require(supports_alpha_daily(ins), "Alpha daily v1 supports US/USD equities only");
     const auto symbol = str(ins, "symbol"), instrument = str(ins, "id");
     require(raw.contains("Meta Data") && raw.contains("Time Series (Daily)"),
             "Provider returned no daily data (key, quota or entitlement); "
