@@ -1,9 +1,10 @@
 """Read-only fixture verification, restricted to an isolated test runtime."""
 import argparse,json,urllib.request
+from isolated_http import open_local, test_session
 p=argparse.ArgumentParser();p.add_argument('--url',required=True);p.add_argument('--instrument',default='us:ibm');a=p.parse_args()
-def get(path):return json.load(urllib.request.urlopen(a.url+path,timeout=60))
+def get(path):return json.load(open_local(a.url+path,timeout=60))
 from urllib.parse import urlencode
-assert get('/api/session').get('environment')=='test','Refusing fixture tests against user data'
+test_session(a.url)
 r=get('/api/research?'+urlencode({'instrument':a.instrument}))
 d=get('/api/data')
 assert not d['demo_present'],'Use real data workspace'

@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <ctime>
 #include <deque>
+#include <functional>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <regex>
@@ -30,8 +32,8 @@ inline std::string str(const json &j, const char *k) {
     return s;
 }
 inline Money decimal(const std::string &s) {
-    require(std::regex_match(s, std::regex(R"(-?[0-9]{1,13}(\.[0-9]{1,6})?)")),
-            "Decimal must be a string, <=6 decimal places: " + s);
+    static const std::regex pattern(R"(-?[0-9]{1,13}(\.[0-9]{1,6})?)");
+    require(std::regex_match(s, pattern), "Decimal must be a string, <=6 decimal places: " + s);
     bool neg = s[0] == '-';
     auto p = s.find('.');
     auto whole = s.substr(neg ? 1 : 0, p == std::string::npos ? p : p - (neg ? 1 : 0));
@@ -66,8 +68,8 @@ inline Money product(Money a, Money b) {
     return prorate(a, b, scale);
 }
 inline std::chrono::sys_days date(const std::string &s) {
-    require(std::regex_match(s, std::regex(R"([0-9]{4}-[0-9]{2}-[0-9]{2})")),
-            "Expected YYYY-MM-DD");
+    static const std::regex pattern(R"([0-9]{4}-[0-9]{2}-[0-9]{2})");
+    require(std::regex_match(s, pattern), "Expected YYYY-MM-DD");
     int y = std::stoi(s.substr(0, 4)), m = std::stoi(s.substr(5, 2)), d = std::stoi(s.substr(8, 2));
     auto v = std::chrono::year(y) / std::chrono::month(m) / std::chrono::day(d);
     require(v.ok() && y >= 1900 && y <= 2200, "Invalid date");
@@ -139,7 +141,8 @@ inline void validate(const std::string &kind, const json &v) {
         require(dec(v, "quantity") != 0 && dec(v, "price") > 0 && dec(v, "fee") >= 0,
                 "Invalid trade quantity/price/fee");
         if (v.contains("sequence"))
-            require(v["sequence"].is_number_integer() && v["sequence"].get<int>() >= 0,
+            require(v["sequence"].is_number_integer() && v["sequence"] >= 0 &&
+                        v["sequence"] <= std::numeric_limits<int>::max(),
                     "Invalid trade sequence");
         source(v);
     } else if (kind == "cashflows") {
@@ -148,16 +151,18 @@ inline void validate(const std::string &kind, const json &v) {
         date(str(v, "date"));
         currency(str(v, "currency"));
         auto k = str(v, "kind");
-        std::set<std::string> allowed = {"deposit", "withdrawal", "dividend",   "interest",
-                                         "fee",     "tax",        "fx_transfer"};
+        std::set<std::string> allowed = {"deposit", "withdrawal", "dividend",    "interest",
+                                         "fee",     "tax",        "fx_transfer", "fee_refund"};
         require(allowed.contains(k),
                 "Unsupported cash event; corporate actions require explicit handling");
         auto a = dec(v, "amount");
         require((k != "deposit" || a > 0) && (k != "withdrawal" || a < 0) &&
-                    ((k != "fee" && k != "tax") || a <= 0),
+                    ((k != "fee" && k != "tax") || a <= 0) && (k != "fee_refund" || a > 0),
                 "Cash event sign mismatch");
-        if (k == "fx_transfer")
+        if (k == "fx_transfer") {
+            require(a != 0, "FX transfers require two nonzero amounts");
             id(str(v, "transfer_id"));
+        }
         source(v);
     } else if (kind == "quotes" || kind == "bars") {
         id(str(v, "instrument"));
@@ -195,8 +200,8 @@ inline void validate(const std::string &kind, const json &v) {
         if (str(v, "concept") == "capex")
             require(dec(v, "value") >= 0, "Canonical capex is a positive outflow");
         if (v.contains("priority"))
-            require(v["priority"].is_number_integer() && v["priority"].get<int>() >= 0 &&
-                        v["priority"].get<int>() <= 10000,
+            require(v["priority"].is_number_integer() && v["priority"] >= 0 &&
+                        v["priority"] <= 10000,
                     "Invalid mapping priority");
         source(v);
         auto k = str(v, "period_kind");
@@ -226,6 +231,10 @@ inline void validate(const std::string &kind, const json &v) {
         if (v.contains("quantity")) {
             id(str(v, "instrument"));
             dec(v, "quantity");
+            if (v.contains("cost_basis"))
+                dec(v, "cost_basis");
+            if (v.contains("cost_price"))
+                dec(v, "cost_price");
         }
         source(v);
     } else if (kind == "estimates") {
@@ -324,6 +333,15 @@ inline json merge_data(json current, const json &batch) {
     std::map<std::string, json> ins;
     for (auto &i : current["instruments"])
         ins[str(i, "id")] = i;
+    if (batch.contains("valuations"))
+        for (const auto &v : batch["valuations"]) {
+            const auto &k = str(v, "instrument");
+            require(ins.contains(k), "Unknown instrument: " + k);
+            require(str(v.at("assumptions"), "currency") == str(ins.at(k), "currency"),
+                    "DCF currency must match the registered instrument");
+            require(str(ins.at(k), "sector") != "Financials",
+                    "Industrial FCFF DCF not applicable to Financials");
+        }
     for (auto kind :
          {"trades", "quotes", "bars", "facts", "splits", "notes", "estimates", "valuations"})
         for (auto &v : current[kind]) {
@@ -385,27 +403,34 @@ struct Position {
     long double realized_base = 0;
     bool base_complete = true;
 };
-inline json portfolio(const json &data, const std::string &asof, bool include_curve = false) {
+} // namespace reach
+#include "performance.hpp"
+#include "statements.hpp"
+namespace reach {
+using PositionKey = std::tuple<std::string, std::string, std::string>;
+using CloseObserver =
+    std::function<void(const std::string &, const std::map<PositionKey, Position> &,
+                       const std::map<std::pair<std::string, std::string>, Money> &)>;
+inline json portfolio(const json &data, const std::string &asof, bool include_curve = false,
+                      const CloseObserver &on_close = {}) {
     date(asof);
     std::map<std::string, json> instruments, marks;
-    std::map<std::string, std::vector<json>> rates;
+    std::map<std::string, std::map<std::string, const json *>> rates;
     for (auto &i : data["instruments"])
         instruments[str(i, "id")] = i;
     for (auto &f : data["fx"])
         if (str(f, "date") <= asof)
-            rates[str(f, "currency")].push_back(f);
+            rates[str(f, "currency")][str(f, "date")] = &f;
     auto fx = [&](const std::string &c, const std::string &d) -> long double {
         if (c == "USD")
             return 1;
-        json best;
-        for (auto &f : rates[c])
-            if (str(f, "date") <= d &&
-                (best.is_null() || str(f, "date") > str(best, "date") ||
-                 (str(f, "date") == str(best, "date") && str(f, "id") > str(best, "id"))))
-                best = f;
-        return best.is_null() || days(str(best, "date"), d) > 7
-                   ? NAN
-                   : static_cast<long double>(dec(best, "rate")) / scale;
+        const auto &series = rates[c];
+        auto it = series.upper_bound(d);
+        if (it == series.begin())
+            return NAN;
+        --it;
+        return days(it->first, d) > 7 ? NAN
+                                      : static_cast<long double>(dec(*it->second, "rate")) / scale;
     };
     for (auto &q : data["quotes"])
         if (str(q, "date") <= asof) {
@@ -428,17 +453,19 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
                std::make_tuple(str(b, "date"), b["_type"] == "splits" ? 0 : 1,
                                b.value("sequence", 0), str(b, "id"));
     });
-    using Key = std::tuple<std::string, std::string, std::string>;
+    using Key = PositionKey;
     std::map<Key, Position> positions;
+    std::map<std::string, std::string> latest_split;
     std::map<std::pair<std::string, std::string>, Money> cash;
     std::map<std::string, long double> incomes;
-    std::map<std::string, bool> strategy_complete;
+    std::set<std::string> missing_income;
     json warnings = json::array();
     long double external = 0;
     bool complete = true, external_complete = true;
-    for (auto &e : events) {
+    auto apply_trade = [&](const json &e) {
         auto a = str(e, "account"), i = str(e, "instrument");
         if (e["_type"] == "splits") {
+            latest_split[i] = str(e, "date");
             for (auto &[k, p] : positions)
                 if (std::get<0>(k) == a && std::get<1>(k) == i) {
                     p.qty = 0;
@@ -450,7 +477,7 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
                         p.qty = add(p.qty, l.qty);
                     }
                 }
-            continue;
+            return;
         }
         auto s = str(e, "strategy"), c = str(e, "currency"), d = str(e, "date");
         Key k = {a, i, s};
@@ -460,7 +487,6 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
         cash[{a, c}] = add(cash[{a, c}], add(-gross, -fee));
         if (!std::isfinite(rate)) {
             p.base_complete = false;
-            strategy_complete[s] = false;
             complete = false;
         }
         if (q > 0) {
@@ -494,31 +520,127 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
                 p.realized_base += number(proceeds) * rate - basecost;
             p.qty = add(p.qty, q);
         }
-    }
-    for (auto &e : data["cashflows"])
-        if (str(e, "date") <= asof) {
-            auto a = str(e, "account"), c = str(e, "currency"), s = str(e, "strategy"),
-                 kind = str(e, "kind");
-            auto n = dec(e, "amount");
-            cash[{a, c}] = add(cash[{a, c}], n);
-            auto f = fx(c, str(e, "date"));
-            if (kind == "deposit" || kind == "withdrawal") {
-                if (std::isfinite(f))
-                    external += number(n) * f;
-                else
-                    external_complete = false;
-            } else if (kind != "fx_transfer") {
-                if (std::isfinite(f))
-                    incomes[s] += number(n) * f;
-                else {
-                    strategy_complete[s] = false;
-                    complete = false;
-                }
+    };
+    auto apply_flow = [&](const json &e) {
+        auto a = str(e, "account"), c = str(e, "currency"), s = str(e, "strategy"),
+             kind = str(e, "kind");
+        auto n = dec(e, "amount");
+        cash[{a, c}] = add(cash[{a, c}], n);
+        auto f = fx(c, str(e, "date"));
+        if (kind == "deposit" || kind == "withdrawal") {
+            if (std::isfinite(f))
+                external += number(n) * f;
+            else {
+                warnings.push_back("Missing external flow FX: " + c + " " + str(e, "date"));
+                external_complete = false;
+            }
+        } else if (kind != "fx_transfer") {
+            incomes.try_emplace(s, 0);
+            if (std::isfinite(f))
+                incomes[s] += number(n) * f;
+            else {
+                warnings.push_back("Missing income FX: " + c + " " + str(e, "date"));
+                missing_income.insert(s);
+                complete = false;
             }
         }
+    };
+    std::vector<Observation> points;
+    if (!include_curve) {
+        for (const auto &e : events)
+            apply_trade(e);
+        for (const auto &e : data.at("cashflows"))
+            if (str(e, "date") <= asof)
+                apply_flow(e);
+    } else {
+        // Share the FIFO and cash event handlers with the point-in-time path.
+        // Look up each day's marks once, never price historical holdings with the final close.
+        struct Day {
+            std::vector<const json *> flows, quotes;
+        };
+        std::map<std::string, Day> calendar;
+        std::set<std::string> held, currencies;
+        for (const auto &e : events) {
+            calendar.try_emplace(str(e, "date"));
+            held.insert(str(e, "instrument"));
+            if (e.contains("currency"))
+                currencies.insert(str(e, "currency"));
+        }
+        for (const auto &e : data.at("cashflows"))
+            if (str(e, "date") <= asof) {
+                calendar[str(e, "date")].flows.push_back(&e);
+                currencies.insert(str(e, "currency"));
+            }
+        for (const auto &r : data.at("reconciliations"))
+            if (r.value("source", "") == "IBKR Flex history" && str(r, "date") <= asof)
+                calendar.try_emplace(str(r, "date"));
+        if (!calendar.empty()) {
+            const auto first = calendar.begin()->first;
+            for (const auto &q : data.at("quotes"))
+                if (held.contains(str(q, "instrument")) && str(q, "date") <= asof)
+                    calendar[str(q, "date")].quotes.push_back(&q);
+            for (const auto &c : currencies)
+                if (c != "USD")
+                    for (const auto &[d, _] : rates[c])
+                        if (d >= first)
+                            calendar.try_emplace(d);
+            calendar.try_emplace(asof);
+            struct Mark {
+                std::string day;
+                Money price;
+            };
+            std::map<std::string, Mark> prices;
+            auto next = events.begin();
+            for (const auto &[day, changes] : calendar) {
+                for (auto q : changes.quotes)
+                    prices[str(*q, "instrument")] = {day, dec(*q, "price")};
+                if (day < first)
+                    continue;
+                while (next != events.end() && next->at("date") == day)
+                    apply_trade(*next++);
+                for (auto e : changes.flows)
+                    apply_flow(*e);
+                if (on_close)
+                    on_close(day, positions, cash);
+                bool ok = complete, stale = false;
+                long double nav = 0;
+                for (const auto &[key, pos] : positions) {
+                    if (!pos.qty)
+                        continue;
+                    const auto &id = std::get<1>(key);
+                    auto it = prices.find(id);
+                    if (it == prices.end() ||
+                        (latest_split.contains(id) && it->second.day < latest_split.at(id))) {
+                        ok = false;
+                        continue;
+                    }
+                    const auto &m = it->second;
+                    auto f = fx(str(instruments.at(id), "currency"), day);
+                    if (!std::isfinite(f)) {
+                        ok = false;
+                        continue;
+                    }
+                    nav += number(product(pos.qty, m.price)) * f;
+                    stale |= days(m.day, day) > 4;
+                }
+                for (const auto &[key, amount] : cash)
+                    if (amount) {
+                        auto f = fx(key.second, day);
+                        if (!std::isfinite(f)) {
+                            ok = false;
+                            continue;
+                        }
+                        nav += number(amount) * f;
+                    }
+                points.push_back({day, ok ? static_cast<double>(nav) : NAN,
+                                  external_complete ? static_cast<double>(external) : NAN, stale});
+            }
+        }
+    }
     json rows = json::array(), cashrows = json::array(), strategies = json::object(),
          currency_exposure = json::object(), sector_exposure = json::object();
     long double market = 0, cashbase = 0, realized = 0, unrealized = 0;
+    std::set<std::string> missing_strategies, missing_currencies, missing_sectors;
     for (auto &[k, p] : positions) {
         auto [a, i, s] = k;
         auto &in = instruments.at(i);
@@ -530,24 +652,30 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
             bc += l.base_cost;
         }
         auto f = fx(c, asof);
-        bool markok = marks.contains(i) && std::isfinite(f);
+        // Splits are recorded per account, but the raw close is shared by all holders.
+        bool before_split = marks.contains(i) && latest_split.contains(i) &&
+                            str(marks.at(i), "date") < latest_split.at(i);
+        bool markok = marks.contains(i) && !before_split && std::isfinite(f);
         bool ok = p.base_complete && (p.qty == 0 || markok);
-        json row = {{"account", a},
-                    {"instrument", i},
-                    {"strategy", s},
-                    {"symbol", in["symbol"]},
-                    {"name", in["name"]},
-                    {"currency", c},
-                    {"sector", in["sector"]},
-                    {"quantity", number(p.qty)},
-                    {"cost_local", number(cost)},
-                    {"realized_local", number(p.realized)},
-                    {"realized_base",
-                     p.base_complete ? json(static_cast<double>(p.realized_base)) : json(nullptr)},
-                    {"market_value_base", nullptr},
-                    {"unrealized_base", nullptr},
-                    {"price_pnl_base", nullptr},
-                    {"fx_pnl_base", nullptr}};
+        json row = {
+            {"account", a},
+            {"instrument", i},
+            {"strategy", s},
+            {"symbol", in["symbol"]},
+            {"name", in["name"]},
+            {"currency", c},
+            {"sector", in["sector"]},
+            {"quantity", number(p.qty)},
+            {"cost_local", number(cost)},
+            {"average_cost_local",
+             p.qty ? json(static_cast<double>(cost) / static_cast<double>(p.qty)) : json(nullptr)},
+            {"realized_local", number(p.realized)},
+            {"realized_base",
+             p.base_complete ? json(static_cast<double>(p.realized_base)) : json(nullptr)},
+            {"market_value_base", nullptr},
+            {"unrealized_base", nullptr},
+            {"price_pnl_base", nullptr},
+            {"fx_pnl_base", nullptr}};
         long double mv = 0, up = 0;
         if (p.qty && markok) {
             auto &m = marks[i];
@@ -568,7 +696,12 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
         }
         if (p.qty && !markok) {
             complete = false;
-            warnings.push_back("Missing mark or FX: " + str(in, "symbol"));
+            warnings.push_back(
+                (before_split ? "Missing post-split quote: " : "Missing mark or FX: ") +
+                str(in, "symbol"));
+            missing_strategies.insert(s);
+            missing_currencies.insert(c);
+            missing_sectors.insert(str(in, "sector"));
         }
         if (!p.base_complete) {
             complete = false;
@@ -596,6 +729,12 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
         auto sector = str(in, "sector");
         sector_exposure[sector] = sector_exposure.value(sector, 0.0) + static_cast<double>(mv);
     }
+    for (const auto &s : missing_strategies)
+        strategies[s]["market_value_base"] = nullptr;
+    for (const auto &c : missing_currencies)
+        currency_exposure[c] = nullptr;
+    for (const auto &sector : missing_sectors)
+        sector_exposure[sector] = nullptr;
     for (auto &[s, n] : incomes) {
         if (!strategies.contains(s))
             strategies[s] = {{"name", s},
@@ -606,9 +745,10 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
                              {"complete", true}};
         strategies[s]["income_base"] = static_cast<double>(n);
     }
-    for (auto &[s, ok] : strategy_complete)
-        if (!ok && strategies.contains(s))
-            strategies[s]["complete"] = false;
+    for (const auto &s : missing_income) {
+        strategies[s]["complete"] = false;
+        strategies[s]["income_base"] = nullptr;
+    }
     for (auto &[k, n] : cash) {
         auto [a, c] = k;
         auto f = fx(c, asof);
@@ -649,12 +789,20 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
                 v["cash_difference"] =
                     number(add(cash[{str(r, "account"), str(r, "currency")}], -dec(r, "cash")));
             if (r.contains("quantity")) {
-                Money q = 0;
+                Money q = 0, cost = 0;
                 for (auto &[k, p] : positions)
                     if (std::get<0>(k) == str(r, "account") &&
-                        std::get<1>(k) == str(r, "instrument"))
+                        std::get<1>(k) == str(r, "instrument")) {
                         q = add(q, p.qty);
+                        for (const auto &lot : p.lots)
+                            cost = add(cost, lot.cost);
+                    }
                 v["quantity_difference"] = number(add(q, -dec(r, "quantity")));
+                if (r.contains("cost_basis")) {
+                    v["fifo_cost"] = number(cost);
+                    v["cost_difference"] = number(add(cost, -dec(r, "cost_basis")));
+                    v["symbol"] = instruments.at(str(r, "instrument")).at("symbol");
+                }
             }
             reconciliation.push_back(v);
         }
@@ -681,61 +829,22 @@ inline json portfolio(const json &data, const std::string &asof, bool include_cu
         {"reconciliation", reconciliation},
         {"scenario_model",
          "Long cash equities, linear price/FX shocks; no option or broker margin model"}};
-    if (include_curve) {
-        std::set<std::string> dates;
-        for (auto kind : {"quotes", "cashflows", "trades", "splits"})
-            for (auto &r : data[kind])
-                if (str(r, "date") <= asof)
-                    dates.insert(str(r, "date"));
-        require(dates.size() <= 2000, "v1 curve limit exceeded (2000 dates)");
-        json curve = json::array();
-        double peak = 0, maxdd = 0, prevnav = 0, prevflow = 0, index = 100;
-        bool started = false, chain = true;
-        for (auto &d : dates) {
-            auto p = portfolio(data, d, false);
-            json point = {{"date", d},
-                          {"nav", p["nav"]},
-                          {"pnl", p["economic_pnl"]},
-                          {"return_index", nullptr}};
-            if (p["complete"] == true) {
-                double n = p["nav"], flow = p["net_external_flows"];
-                if (!started && n > 0) {
-                    started = true;
-                    prevnav = n;
-                    prevflow = flow;
-                } else if (started && chain && prevnav > 0) {
-                    double r = (n - (flow - prevflow)) / prevnav;
-                    if (r < 0)
-                        chain = false;
-                    else
-                        index *= r;
-                    prevnav = n;
-                    prevflow = flow;
-                }
-                if (started && chain) {
-                    point["return_index"] = index;
-                    peak = std::max(peak, index);
-                    if (peak > 0)
-                        maxdd = std::min(maxdd, index / peak - 1);
-                }
-            } else
-                chain = false;
-            curve.push_back(point);
-        }
-        result["curve"] = curve;
-        result["max_drawdown"] = chain && started ? json(maxdd) : json(nullptr);
-        result["return_method"] = "End-of-day external cashflow approximation, not intraday exact "
-                                  "TWR; incomplete history breaks the chain";
-    }
+    if (include_curve)
+        summarize_performance(result, points);
     return result;
 }
 
-inline json fundamentals(const json &data, const std::string &instrument, const std::string &asof) {
+inline json fundamentals(const json &data, const std::string &instrument, const std::string &asof,
+                         bool include_series = true) {
     date(asof);
     json selected = json::object(), history = json::array();
+    // Keep distinct units, period types and fiscal periods separate across restatements.
+    using Series = std::tuple<std::string, std::string, std::string>;
+    std::map<Series, std::map<std::pair<std::string, std::string>, const json *>> periods;
     for (auto &f : data["facts"])
         if (str(f, "instrument") == instrument && str(f, "filed") <= asof) {
-            history.push_back(f);
+            if (include_series)
+                history.push_back(f);
             auto k = str(f, "concept") + "|" + str(f, "unit") + "|" + str(f, "period_kind");
             if (str(f, "period_kind") != "annual" && str(f, "period_kind") != "instant")
                 continue;
@@ -745,15 +854,37 @@ inline json fundamentals(const json &data, const std::string &instrument, const 
             };
             if (!selected.contains(k) || rank(f) > rank(selected[k]))
                 selected[k] = f;
+            if (include_series && str(f, "period_kind") == "annual") {
+                auto &record = periods[{str(f, "concept"), str(f, "unit"), str(f, "period_kind")}]
+                                      [{str(f, "period_end"), str(f, "period_start")}];
+                if (!record || rank(f) > rank(*record))
+                    record = &f;
+            }
         }
+    json annual = json::array();
+    for (const auto &[key, observations] : periods) {
+        json values = json::array();
+        for (const auto &[_, f] : observations) {
+            values.push_back({{"id", f->at("id")},
+                              {"period_start", f->at("period_start")},
+                              {"period_end", f->at("period_end")},
+                              {"filed", f->at("filed")},
+                              {"value", f->at("value")},
+                              {"accession", f->at("accession")}});
+        }
+        annual.push_back({{"concept", std::get<0>(key)},
+                          {"unit", std::get<1>(key)},
+                          {"values", std::move(values)}});
+    }
     json facts = json::array();
     for (auto &[_, v] : selected.items())
         facts.push_back(v);
     return {{"instrument", instrument},
             {"as_of", asof},
             {"selected", facts},
-            {"history", history},
-            {"coverage", "Annual + instant normalized facts; quarterly history retained; no "
+            {"history", std::move(history)},
+            {"annual_series", std::move(annual)},
+            {"coverage", "Annual, discrete quarter and instant reported facts; no "
                          "synthesized TTM or consensus"}};
 }
 inline json dcf(const json &v) {
@@ -765,7 +896,9 @@ inline json dcf(const json &v) {
     };
     double f = get("fcff"), growth = get("growth"), wacc = get("wacc"),
            terminal = get("terminal_growth"), debt = get("net_debt"), shares = get("shares");
-    require(v.contains("years") && v["years"].is_number_integer(), "Integer years required");
+    require(v.contains("years") && v["years"].is_number_integer() && v["years"] >= 1 &&
+                v["years"] <= 20,
+            "Integer years from 1 to 20 required");
     int years = v["years"];
     require(f > 0 && f <= 1e15 && shares > 0 && shares <= 1e15 && std::abs(debt) <= 1e15 &&
                 years >= 1 && years <= 20 && growth > -.95 && growth <= 1 && wacc > 0 &&
@@ -796,6 +929,32 @@ inline json dcf(const json &v) {
         {"model",
          "User-supplied unlevered FCFF; operating cash flow minus capex is not automatically FCFF"},
         {"assumptions", v}};
+}
+// Use the same DCF engine for every cell. An out-of-domain neighbour must not
+// discard a valid base result or be approximated by a different rate.
+inline json dcf_grid(const json &assumptions) {
+    auto base = dcf(assumptions);
+    const double wacc = assumptions.at("wacc"), terminal = assumptions.at("terminal_growth");
+    json rows = json::array(), growth = json::array();
+    for (int col = -1; col <= 1; ++col)
+        growth.push_back(terminal + col * .005);
+    for (int row = -1; row <= 1; ++row) {
+        const auto rate = wacc + row * .01;
+        json prices = json::array();
+        for (int col = -1; col <= 1; ++col) {
+            auto input = assumptions;
+            input["wacc"] = rate;
+            input["terminal_growth"] = growth[col + 1];
+            try {
+                prices.push_back(row == 0 && col == 0 ? base.at("per_share")
+                                                      : dcf(input).at("per_share"));
+            } catch (const std::runtime_error &) {
+                prices.push_back(nullptr);
+            }
+        }
+        rows.push_back({{"wacc", rate}, {"per_share", prices}});
+    }
+    return {{"base", base}, {"growth", growth}, {"rows", rows}};
 }
 inline json stress(const json &p, const json &input) {
     require(p["complete"] == true, "Cannot stress incomplete portfolio");

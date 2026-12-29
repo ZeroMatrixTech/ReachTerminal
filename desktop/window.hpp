@@ -1,11 +1,14 @@
 #pragma once
 #include "api.hpp"
 #include "widgets.hpp"
+#include <cerrno>
 #include <ctime>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <set>
-#include <sys/stat.h>
+#include <unistd.h>
 class Terminal {
     struct Job {
         int revision;
@@ -24,23 +27,42 @@ class Terminal {
     };
     std::atomic<bool> stopping{false};
     std::shared_ptr<std::atomic<bool>> life = std::make_shared<std::atomic<bool>>(true);
-    LocalApi api;
+    LocalApi api, brokerApi;
     std::mutex mutex;
     std::condition_variable cv;
-    std::queue<Job> queue;
-    std::thread worker;
+    std::queue<Job> queue, brokerQueue;
+    std::thread worker, brokerWorker;
     std::atomic<int> revision{0}, pending{0};
-    GtkWidget *window, *content, *status, *instrumentBox, *dateBox, *nav;
+    GtkWidget *window, *content, *status, *instrumentBox, *dateBox, *scroll;
+    GtkWidget *registrationCIK = nullptr;
+    unsigned long brokerQuery = 0, loginCheck = 0;
+    int writes = 0;
     std::vector<GtkWidget *> navButtons;
-    json instruments = json::array(), brokerAccounts = json::array();
+    json instruments = json::array();
     std::string selected, contract;
     int pageIndex = 0;
+    std::string riskBenchmark = "NASDAQNQGIT", riskRate = "DGS3MO", riskThreshold = "20",
+                riskPeriod = "ALL", riskNotice;
+    int riskTab = 0, strategyTab = 0, driversTab = 0, policyWeight = 100;
+    std::string driversDate, driversPeriod = "ALL", scenarioChoice = "combined";
+    json scenarioInput = json::object();
+    GtkWidget *testDriverTabs = nullptr;
+    bool testScenarioRan = false;
+    std::string strategyDim = "strategy", strategyPeriod = "ALL", strategyWindow = "60",
+                strategyDate, strategyNotice, strategyKey;
     guint monitor = 0;
     int64_t deadline = 0;
     bool brokerBusy = false, testMode = false, connected = false;
+    std::string budgetDate;
+    json budgetInput = json::object();
+    int budgetTab = 0;
+    GtkWidget *testBudgetTabs = nullptr;
     int testPage = -1;
+    GtkWidget *testStrategyTabs = nullptr;
+    bool testLabelSaved = false;
     std::string snapshot;
-    bool testFailed = false;
+    bool testFailed = false, testCompleted = false;
+    bool staleMarginDropped = false, marginVerified = false;
     json lastHedge;
     GtkListStore *hedgeStore = nullptr;
     static std::string today() {
@@ -62,27 +84,32 @@ class Terminal {
     }
     void request(std::function<json(LocalApi &)> work, std::function<void(const json &)> done,
                  std::function<void(const std::string &)> failed = {}, bool global = false,
-                 bool durable = false) {
+                 bool durable = false, bool broker = false) {
         footer("正在连接本地 C++ 服务…");
         pending++;
+        if (durable)
+            ++writes;
         {
             std::lock_guard lock(mutex);
-            queue.push({revision.load(), global, durable, std::move(work), std::move(done),
-                        std::move(failed)});
+            (broker ? brokerQueue : queue)
+                .push({revision.load(), global, durable, std::move(work), std::move(done),
+                       std::move(failed)});
         }
-        cv.notify_one();
+        cv.notify_all();
     }
     void get(const std::string &path, std::function<void(const json &)> done) {
-        request([path](LocalApi &a) { return a.get(path); }, std::move(done));
+        request([path](LocalApi &a) { return a.get(path); }, std::move(done), {}, false, false,
+                path.starts_with("/api/ibkr/"));
     }
     void post(const std::string &path, const json &body, std::function<void(const json &)> done) {
         bool durable = path == "/api/import" || path == "/api/notes" || path == "/api/valuations" ||
                        path == "/api/hedge/models" || path == "/api/sec/fetch" ||
-                       path == "/api/market/daily" || path == "/api/news/fetch" ||
-                       path == "/api/macro/fetch" || path == "/api/ibkr/settings" ||
-                       path == "/api/ibkr/prepare";
+                       path == "/api/sec/reindex" || path == "/api/market/daily" ||
+                       path == "/api/news/fetch" || path == "/api/macro/fetch" ||
+                       path == "/api/ibkr/settings" || path == "/api/ibkr/prepare" ||
+                       path == "/api/flex/strategy/label";
         request([path, body](LocalApi &a) { return a.post(path, body); }, std::move(done), {},
-                false, durable);
+                false, durable, path.starts_with("/api/ibkr/"));
     }
     void show() {
         gtk_widget_show_all(content);
@@ -93,6 +120,8 @@ class Terminal {
         add(content, label(sub, "muted"));
     }
     void stopMonitor() {
+        ++loginCheck;
+        brokerBusy = false;
         if (monitor) {
             g_source_remove(monitor);
             monitor = 0;
@@ -144,10 +173,20 @@ class Terminal {
         }
         add(parent, grid);
     }
-    void reloadInstruments() {
+    void syncRegistration() {
+        if (!registrationCIK)
+            return;
+        std::string cik;
+        for (const auto &i : instruments)
+            if (i.at("id") == selected)
+                cik = i.value("sec_cik", std::string());
+        gtk_entry_set_text(GTK_ENTRY(registrationCIK), cik.c_str());
+    }
+    void reloadInstruments(std::string prefer = {}) {
         request([](LocalApi &a) { return a.get("/api/instruments"); },
-                [this](const json &rows) {
-                    auto keep = selected;
+                [this, prefer](const json &rows) {
+                    auto keep = prefer.empty() ? selected : prefer;
+                    connected = false;
                     instruments = rows;
                     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(instrumentBox));
                     for (auto &i : rows)
@@ -157,6 +196,10 @@ class Terminal {
                     if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(instrumentBox), keep.c_str()) &&
                         !rows.empty())
                         gtk_combo_box_set_active(GTK_COMBO_BOX(instrumentBox), 0);
+                    connected = true;
+                    syncRegistration();
+                    if (pageIndex == 1 || pageIndex == 2 || pageIndex == 4 || pageIndex == 9)
+                        render(pageIndex);
                     footer("研究标的列表已更新");
                 },
                 {}, true);
@@ -170,17 +213,30 @@ class Terminal {
     void hedge();
     void margin();
     void macro();
+    void statements();
+    void performance();
+    void investment();
+    void benchmarkRisk();
+    void strategy();
+    void drivers();
+    void budget();
+    void showBudget(GtkWidget *root, GtkWidget *dates, const json &out);
+    void historySummary(GtkWidget *parent, bool full);
+    void historyImport(GtkWidget *parent);
     void gatewayCheck(GtkWidget *line, GtkWidget *prepare, GtkWidget *results);
     json hedgeInputs(GtkWidget *ccy, GtkWidget *spotShock, GtkWidget *volShock, GtkWidget *days);
     void hedgeResult(GtkWidget *result, const json &r);
     void preview();
     void render(int page) {
         stopMonitor();
+        registrationCIK = nullptr;
+        ++brokerQuery;
         revision++;
         brokerBusy = false;
         contract.clear();
-        brokerAccounts = json::array();
         pageIndex = page;
+        gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll)),
+                                 0);
         clear(content);
         for (size_t i = 0; i < navButtons.size(); ++i) {
             auto ctx = gtk_widget_get_style_context(navButtons[i]);
@@ -217,36 +273,66 @@ class Terminal {
         case 8:
             macro();
             break;
+        case 9:
+            statements();
+            break;
+        case 10:
+            performance();
+            break;
+        case 11:
+            investment();
+            break;
+        case 12:
+            benchmarkRisk();
+            break;
+        case 13:
+            strategy();
+            break;
+        case 14:
+            drivers();
+            break;
+        case 15:
+            budget();
+            break;
         }
         show();
     }
 
   public:
     Terminal(int port, bool selftest, const std::string &image)
-        : api(port, selftest ? "test" : "user", stopping), testMode(selftest), snapshot(image) {
+        : api(port, selftest ? "test" : "user", stopping),
+          brokerApi(port, selftest ? "test" : "user", stopping), testMode(selftest),
+          snapshot(image) {
         window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
         gtk_window_set_title(GTK_WINDOW(window), "ReachTerminal · 原生桌面终端");
         gtk_window_set_default_size(GTK_WINDOW(window), 1440, 940);
         gtk_widget_set_size_request(window, 1050, 650);
         auto shell = box(true, 0);
         gtk_container_add(GTK_CONTAINER(window), shell);
-        auto rail = box(false, 16);
+        auto rail = box(false, 6);
         gtk_widget_set_size_request(rail, 210, -1);
         gtk_style_context_add_class(gtk_widget_get_style_context(rail), "rail");
         gtk_container_set_border_width(GTK_CONTAINER(rail), 18);
-        add(shell, rail);
+        auto railScroll = gtk_scrolled_window_new(nullptr, nullptr);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(railScroll), GTK_POLICY_NEVER,
+                                       GTK_POLICY_AUTOMATIC);
+        gtk_container_add(GTK_CONTAINER(railScroll), rail);
+        add(shell, railScroll);
         add(rail, label("R ↗  REACH", "brand"));
         add(rail, label("TERMINAL / NATIVE C++", "eyebrow"));
         add(rail, label("投资研究工作区", "muted"));
-        const std::vector<std::string> names = {"◫  组合总览",   "⌕  公司研究",   "ƒ  估值工作台",
-                                                "◇  风险与策略", "≋  新闻与研究", "▤  数据中心",
-                                                "Δ  衍生品对冲", "◴  保证金监控", "◎  宏观数据"};
-        for (size_t i = 0; i < names.size(); ++i) {
+        const std::vector<std::string> names = {
+            "◫  组合总览",   "⌕  公司研究", "ƒ  估值工作台", "◇  风险与策略",
+            "≋  新闻与研究", "▤  数据中心", "Δ  衍生品对冲", "◴  保证金监控",
+            "◎  宏观数据",   "▥  三大财报", "↗  长期收益",   "±  收益归因",
+            "≋  基准与风险", "◩  策略绩效", "◈  因子与压力", "▨  风险预算"};
+        navButtons.resize(names.size());
+        for (size_t i : {0, 10, 11, 12, 13, 14, 15, 1, 9, 2, 3, 4, 6, 7, 8, 5}) {
             auto b = button(names[i], [this, i] {
                 if (connected)
                     render(static_cast<int>(i));
             });
-            navButtons.push_back(b);
+            navButtons[i] = b;
             add(rail, b);
         }
         auto space = box();
@@ -262,7 +348,7 @@ class Terminal {
         instrumentBox = gtk_combo_box_text_new();
         gtk_widget_set_hexpand(instrumentBox, true);
         add(top, instrumentBox, true);
-        dateBox = entry(today());
+        dateBox = entry(selftest ? "2026-10-09" : today());
         gtk_widget_set_size_request(dateBox, 135, -1);
         add(top, label("分析日期"));
         add(top, dateBox);
@@ -270,7 +356,7 @@ class Terminal {
                 if (connected)
                     render(pageIndex);
             }));
-        auto scroll = gtk_scrolled_window_new(nullptr, nullptr);
+        scroll = gtk_scrolled_window_new(nullptr, nullptr);
         gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC,
                                        GTK_POLICY_AUTOMATIC);
         content = box(false, 18);
@@ -283,9 +369,20 @@ class Terminal {
         add(main, status);
         on(instrumentBox, "changed", [this] {
             selected = chosen(instrumentBox);
-            if (connected && (pageIndex == 1 || pageIndex == 2 || pageIndex == 4))
+            if (connected)
+                syncRegistration();
+            if (connected && (pageIndex == 1 || pageIndex == 2 || pageIndex == 4 || pageIndex == 9))
                 render(pageIndex);
         });
+        g_signal_connect(window, "delete-event",
+                         G_CALLBACK((+[](GtkWidget *, GdkEvent *, gpointer u) -> gboolean {
+                             auto t = static_cast<Terminal *>(u);
+                             if (!t->writes)
+                                 return FALSE;
+                             t->footer("正在保存或同步，请等操作结束后再关闭窗口。");
+                             return TRUE;
+                         })),
+                         this);
         on(window, "destroy", [this] {
             *life = false;
             stopping = true;
@@ -293,16 +390,16 @@ class Terminal {
             cv.notify_all();
             gtk_main_quit();
         });
-        worker = std::thread([this] {
+        auto dispatch = [this](std::queue<Job> &jobs, LocalApi &client) {
             while (!stopping) {
                 Job j;
                 {
                     std::unique_lock lock(mutex);
-                    cv.wait(lock, [this] { return stopping || !queue.empty(); });
+                    cv.wait(lock, [this, &jobs] { return stopping || !jobs.empty(); });
                     if (stopping)
                         break;
-                    j = std::move(queue.front());
-                    queue.pop();
+                    j = std::move(jobs.front());
+                    jobs.pop();
                 }
                 if (!j.global && !j.durable && j.revision != revision.load()) {
                     pending--;
@@ -310,7 +407,7 @@ class Terminal {
                 }
                 auto result = new Completion{this, life, std::move(j), {}, {}};
                 try {
-                    result->data = result->job.work(api);
+                    result->data = result->job.work(client);
                 } catch (const std::exception &e) {
                     result->error = e.what();
                 }
@@ -322,8 +419,13 @@ class Terminal {
                             return G_SOURCE_REMOVE;
                         auto t = r->owner;
                         t->pending--;
-                        if (!r->job.global && r->job.revision != t->revision.load())
+                        if (r->job.durable)
+                            --t->writes;
+                        if (!r->job.global && r->job.revision != t->revision.load()) {
+                            if (r->job.durable && !r->error.empty())
+                                t->footer("后台操作失败 · " + r->error);
                             return G_SOURCE_REMOVE;
+                        }
                         try {
                             if (!r->error.empty()) {
                                 t->footer(r->error);
@@ -331,6 +433,8 @@ class Terminal {
                                     r->job.failed(r->error);
                                 if (t->testMode)
                                     t->testFailed = true;
+                                if (t->testMode)
+                                    std::cerr << "Desktop request: " << r->error << '\n';
                             } else {
                                 t->footer("本地工作区 · 数据来源和分析日期可追溯");
                                 r->job.done(r->data);
@@ -339,15 +443,20 @@ class Terminal {
                         } catch (const std::exception &e) {
                             t->footer(e.what());
                             if (t->testMode)
+                                std::cerr << "Desktop view: " << e.what() << '\n';
+                            if (t->testMode)
                                 t->testFailed = true;
                         }
                         return G_SOURCE_REMOVE;
                     },
                     result, nullptr);
             }
-        });
+        };
+        worker = std::thread(dispatch, std::ref(queue), std::ref(api));
+        brokerWorker = std::thread(dispatch, std::ref(brokerQueue), std::ref(brokerApi));
         request(
             [](LocalApi &a) {
+                a.checkBackend();
                 a.connect();
                 return a.get("/api/instruments");
             },
@@ -370,6 +479,7 @@ class Terminal {
                 add(content, button("重试连接", [this] {
                         request(
                             [](LocalApi &a) {
+                                a.checkBackend();
                                 a.connect();
                                 return a.get("/api/instruments");
                             },
@@ -395,15 +505,93 @@ class Terminal {
                     }
                     if (!t->connected || t->pending.load() != 0)
                         return G_SOURCE_CONTINUE;
-                    if (++t->testPage < 9) {
+                    ++t->testPage;
+                    if (t->testPage >= 10 && t->testPage <= 13 && !t->snapshot.empty()) {
+                        auto file = t->snapshot;
+                        t->snapshot = file + (t->testPage == 10   ? ".statements.png"
+                                              : t->testPage == 11 ? ".performance.png"
+                                              : t->testPage == 12 ? ".investment.png"
+                                                                  : ".risk.png");
+                        t->preview();
+                        t->snapshot = file;
+                    }
+                    if (t->testPage == 14) {
+                        if (!t->testLabelSaved || !t->testStrategyTabs) {
+                            t->testFailed = true;
+                            return G_SOURCE_CONTINUE;
+                        }
+                        if (!t->snapshot.empty()) {
+                            auto file = t->snapshot;
+                            for (auto [tab, view] :
+                                 std::vector<std::pair<int, std::string>>{{1, "rolling"},
+                                                                          {2, "matrix"},
+                                                                          {5, "labels"},
+                                                                          {0, "strategy"}}) {
+                                gtk_notebook_set_current_page(GTK_NOTEBOOK(t->testStrategyTabs),
+                                                              tab);
+                                t->snapshot = file + "." + view + ".png";
+                                t->preview();
+                            }
+                            t->snapshot = file;
+                        }
+                    }
+                    if (t->testPage == 15) {
+                        if (!t->testDriverTabs || !t->testScenarioRan) {
+                            t->testFailed = true;
+                            return G_SOURCE_CONTINUE;
+                        }
+                        if (!t->snapshot.empty()) {
+                            auto file = t->snapshot;
+                            for (auto [tab, view] :
+                                 std::vector<std::pair<int, std::string>>{{1, "brinson"},
+                                                                          {2, "factors"},
+                                                                          {3, "stress"},
+                                                                          {4, "impact"},
+                                                                          {5, "influence"},
+                                                                          {0, "drivers"}}) {
+                                gtk_notebook_set_current_page(GTK_NOTEBOOK(t->testDriverTabs), tab);
+                                t->snapshot = file + "." + view + ".png";
+                                t->preview();
+                            }
+                            t->snapshot = file;
+                        }
+                    }
+                    if (t->testPage < static_cast<int>(t->navButtons.size())) {
+                        if (t->testPage == 12)
+                            gtk_entry_set_text(GTK_ENTRY(t->dateBox), "2026-12-01");
                         t->render(t->testPage);
                         return G_SOURCE_CONTINUE;
                     }
-                    if (t->testPage == 9) {
-                        t->render(6);
+                    if (t->testPage == static_cast<int>(t->navButtons.size())) {
+                        if (!t->testBudgetTabs) {
+                            t->testFailed = true;
+                            return G_SOURCE_CONTINUE;
+                        }
+                        if (!t->snapshot.empty()) {
+                            auto file = t->snapshot;
+                            for (auto [tab, view] :
+                                 std::vector<std::pair<int, std::string>>{{1, "tail"},
+                                                                          {2, "factor-trend"},
+                                                                          {3, "joint"},
+                                                                          {4, "greeks"},
+                                                                          {0, "budget"}}) {
+                                gtk_notebook_set_current_page(GTK_NOTEBOOK(t->testBudgetTabs), tab);
+                                t->snapshot = file + "." + view + ".png";
+                                t->preview();
+                            }
+                            t->snapshot = file;
+                        }
+                        if (!t->marginVerified || !t->staleMarginDropped) {
+                            std::cerr << "Desktop margin account switch failed\n";
+                            t->testFailed = true;
+                            return G_SOURCE_CONTINUE;
+                        }
+                        gtk_entry_set_text(GTK_ENTRY(t->dateBox), "2026-10-09");
+                        t->render(1);
                         return G_SOURCE_CONTINUE;
                     }
                     t->preview();
+                    t->testCompleted = true;
                     gtk_widget_destroy(t->window);
                     return G_SOURCE_REMOVE;
                 },
@@ -415,12 +603,14 @@ class Terminal {
         cv.notify_all();
         if (worker.joinable())
             worker.join();
+        if (brokerWorker.joinable())
+            brokerWorker.join();
     }
     void run() {
         gtk_widget_show_all(window);
         gtk_main();
     }
     bool failed() const {
-        return testFailed;
+        return testFailed || (testMode && !testCompleted);
     }
 };

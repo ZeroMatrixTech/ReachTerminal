@@ -2,10 +2,12 @@
 """Package the Linux executable with embedded frontend; no runtime state copied."""
 import argparse,hashlib,shutil,tarfile,platform
 from pathlib import Path
+from package_utils import install_programs
 root=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser();p.add_argument('--output',required=True);a=p.parse_args();out=Path(a.output).resolve();out.mkdir(parents=True,exist_ok=True)
 name='ReachTerminal-0.1.0-linux-'+platform.machine();folder=out/name;folder.mkdir(exist_ok=True)
-shutil.copy2(root/'build/reachterminal',folder/'reachterminal');shutil.copy2(root/'LICENSE',folder/'LICENSE')
+install_programs(root, folder)
+shutil.copy2(root/'LICENSE',folder/'LICENSE')
 (folder/'start.sh').write_text('''#!/usr/bin/env bash
 set -euo pipefail
 base="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

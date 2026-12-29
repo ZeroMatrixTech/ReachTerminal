@@ -3,12 +3,14 @@
 void Terminal::preview() {
     if (snapshot.empty())
         return;
+    // Pending notebook changes can invalidate a previous allocation. Drain them
+    // first, then allocate and draw in the same main-loop turn.
+    while (gtk_events_pending())
+        gtk_main_iteration();
     gtk_container_check_resize(GTK_CONTAINER(window));
     GtkAllocation allocation;
     gtk_widget_get_allocation(window, &allocation);
     gtk_widget_size_allocate(window, &allocation);
-    while (gtk_events_pending())
-        gtk_main_iteration();
     int width = gtk_widget_get_allocated_width(window),
         height = gtk_widget_get_allocated_height(window);
     auto surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
@@ -27,24 +29,42 @@ int main(int argc, char **argv) {
     std::string image;
     int port = 8788;
     try {
-        if (auto p = std::getenv("REACH_DESKTOP_PORT"))
-            port = std::stoi(p);
+        bool checkBackend = false;
+        if (auto p = std::getenv("REACH_DESKTOP_PORT")) {
+            std::string s = p;
+            if (s.empty() || s.size() > 5 || s[0] == '0' ||
+                s.find_first_not_of("0123456789") != std::string::npos)
+                throw std::runtime_error("Invalid local port");
+            port = std::stoi(s);
+        }
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--self-test")
                 test = true;
+            else if (a == "--check-backend")
+                checkBackend = true;
             else if (a == "--snapshot" && i + 1 < argc)
                 image = argv[++i];
             else
-                throw std::runtime_error(
-                    "Usage: reachterminal-desktop [--self-test] [--snapshot FILE]");
+                throw std::runtime_error("Usage: reachterminal-desktop [--self-test [--snapshot "
+                                         "FILE]] [--check-backend]");
         }
         if (port < 1 || port > 65535)
             throw std::runtime_error("Invalid local port");
         curl_global_init(CURL_GLOBAL_DEFAULT);
+        if (checkBackend) {
+            std::atomic<bool> stop = false;
+            LocalApi connection(port, test ? "test" : "user", stop);
+            connection.checkBackend();
+            return 0;
+        }
+        if (!image.empty() && !test)
+            throw std::runtime_error("预览仅用于隔离测试");
         int gtkArgc = 1;
         if (!gtk_init_check(&gtkArgc, &argv))
             throw std::runtime_error("无法连接图形桌面；请在本机桌面会话运行原生终端。");
+        if (test)
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
         auto css = gtk_css_provider_new();
         gtk_css_provider_load_from_data(css, R"CSS(
  * { font-family: "Noto Sans", "DejaVu Sans", sans-serif; font-size: 13px; }
@@ -56,6 +76,8 @@ int main(int argc, char **argv) {
  button:hover,button.selected {background:#1b4945;color:#77e3d3;border-color:#388d81;} button:disabled {color:#526675;background:#15202a;}
  entry,spinbutton,combobox button,textview text {background:#0c1721;color:#dce7ef;border-color:#304252;} entry {padding:7px;} spinbutton entry {padding:7px;}
  treeview {background:#111d28;color:#dbe7ef;} treeview:selected {background:#24564f;color:#ecfffa;} treeview header button {background:#182b3c;color:#a7c0d0;}
+ notebook {background:#0f1b26;border:1px solid #293d4d;} notebook header {background:#122231;border-bottom:1px solid #314555;}
+ notebook tab {padding:8px 22px; color:#a3b8c8;box-shadow:none;} notebook tab:checked {background:#163738;color:#65dcc9;box-shadow:inset 0 -2px #50ccba;} notebook tab label {font-weight:bold;}
  scrolledwindow {border:none;} .connection {color:#56cdbb;border-left:3px solid #56cdbb;padding:12px;} scrollbar slider {background:#3b5367;min-width:7px;min-height:24px;border-radius:5px;}
 )CSS",
                                         -1, nullptr);
@@ -67,7 +89,8 @@ int main(int argc, char **argv) {
         if (test) {
             if (terminal.failed())
                 return 1;
-            std::cout << "Native desktop: all 9 workspaces and hedge scenario verified in isolated "
+            std::cout << "Native desktop: all 16 workspaces, hedge scenario and account switch "
+                         "verified in isolated "
                          "test environment\n";
         }
         return 0;

@@ -1,11 +1,12 @@
 import argparse,json,urllib.request,urllib.error,time
+from isolated_http import open_local, test_session
 p=argparse.ArgumentParser();p.add_argument('--url',required=True);a=p.parse_args()
-def get(path):return json.load(urllib.request.urlopen(a.url+path,timeout=30))
-session=get('/api/session');assert session['environment']=='test','Refusing real user workspace';token=session['token'];checks=0
+def get(path):return json.load(open_local(a.url+path,timeout=30))
+session=test_session(a.url);token=session['token'];checks=0
 def post(path,v,status=200):
  global checks
  req=urllib.request.Request(a.url+path,data=json.dumps(v).encode(),headers={'X-Reach-Token':token,'Content-Type':'application/json'})
- try:r=urllib.request.urlopen(req,timeout=30)
+ try:r=open_local(req,timeout=30)
  except urllib.error.HTTPError as e:r=e
  data=json.load(r);assert r.status==status,(path,r.status,data);checks+=1;return data
 book={'currency':'USD','positions':[{'id':'release-stock','type':'STK','underlying':'TEST','spot':100,'quantity':10,'multiplier':1}],'scenario':{'spot':-.1,'volatility':0,'days':0}}

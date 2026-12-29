@@ -14,7 +14,11 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j2
+          test -x build/reachterminal-desktop
           ctest --test-dir build --output-on-failure
+          python3 -B tests/runtime_guard_test.py
+          python3 -B tests/isolated_http_test.py
+          python3 -B tests/check_ibkr_test.py
           node --check frontend/app.js
           node --check frontend/release.js
           node --check frontend/gateway-session.js
@@ -35,4 +39,5 @@ jobs:
         run: |
           useradd -m reachtest
           chown -R reachtest:reachtest "$GITHUB_WORKSPACE"
-          runuser -u reachtest -- python3 scripts/test-isolated.py
+          runuser -u reachtest -- python3 scripts/package-native.py --output /tmp/reach-native
+          runuser -u reachtest -- python3 scripts/test-isolated.py --native-package /tmp/reach-native/*.tar.gz

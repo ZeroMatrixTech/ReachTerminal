@@ -6,3 +6,7 @@
 __pycache__/
 /.DS_Store
 /private-data/
+*.[xX][mM][lL]
+!/examples/flex-sample.xml
+ReachTerminal-Flex-*
+ReachTerminal-History-*

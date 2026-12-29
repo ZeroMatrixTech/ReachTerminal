@@ -143,6 +143,8 @@ function positionsTable(p) {
   );
 }
 function exposures(values) {
+  if (Object.values(values).some((v) => v == null))
+    return '<div class="panel-body"><p class="help">持仓报价或汇率缺失，暂时无法计算完整权重。</p></div>';
   const total = Object.values(values).reduce((a, b) => a + b, 0);
   return `<div class="panel-body">${
     Object.entries(values)
@@ -155,6 +157,8 @@ function exposures(values) {
   }<p class="help">占比以股票总市值为分母，不含现金。</p></div>`;
 }
 function emptyWorkspace() {
+  if (state.data?.environment !== "demo")
+    return panel("开始你的研究工作区", '<div class="empty large-empty"><p>在数据中心注册标的，或导入本地账本与财报。</p><button class="primary" data-page="data">进入数据中心</button></div>');
   return panel(
     "开始你的研究工作区",
     `<div class="empty large-empty"><div class="eyebrow">YOUR EDGE STARTS WITH CLEAR DATA</div><h2>让数据、投资论点与组合风险对齐</h2><p>导入真实交易与基本面，建立自己的研究终端。也可以先加载三个虚构全球公司的演示数据，体验完整工作流。</p><button class="primary" id="load-demo">加载合成演示数据</button> <button data-page="data">导入我的数据</button><p class="help">演示只允许加载到空数据库，避免与真实账户混合。</p></div>`,
@@ -162,6 +166,8 @@ function emptyWorkspace() {
 }
 async function render() {
   gatewayMonitor.stop();
+  ibkrEpoch++;
+  ibkrReady = false;
   const g = ++generation;
   $("#page-name").textContent = names[state.page];
   $$("#nav button").forEach((b) =>
@@ -175,7 +181,8 @@ async function render() {
       if (g !== generation) return;
       state.data = data;
       renderData(data);
-      gatewayMonitor.check();
+      if (data.ibkr.configured) gatewayMonitor.check();
+      else $("#ibkr-status-result").textContent = "请先保存本机网关设置，启动网关后授权。";
       return;
     }
     if (["hedge", "margin", "macro"].includes(state.page)) {
@@ -254,6 +261,47 @@ async function render() {
     toast(e.message, true);
   }
 }
+function performancePanel(analysis) {
+  const rows = [...analysis.ranges, ...analysis.years.slice().reverse()];
+  if (!rows.length) return "";
+  const render = (r) => {
+    const name = r.label === "ALL" ? "全部历史" : r.label === "YTD" ? "年初至今" : r.label;
+    const note = r.break_date ? "中断于 " + r.break_date :
+      r.issue === "single_point" ? "仅一个估值日" :
+      r.stale_days ? r.stale_days + " 个估值日使用旧报价" : "—";
+    return `<tr><td>${escape(name)}${r.partial ? " · 部分" : ""}</td>
+      <td>${escape(r.start)} → ${escape(r.end)}</td><td class="num">${pct(r.cumulative)}</td>
+      <td class="num">${pct(r.annualized)}</td><td class="num">${pct(r.max_drawdown)}</td>
+      <td class="num">${money(r.net_flow)}</td><td class="num">${money(r.profit)}</td>
+      <td>${escape(note)}</td></tr>`;
+  };
+  return '<div class="section-gap">' + panel("长期收益与历年表现", table(
+    ["区间", "收盘日期", "区间收益", "年化", "最大回撤", "净入金", "损益", "数据提示"],
+    rows.map(render),
+  ) + '<div class="metric-note">美元计价，日末外部资金流调整，满一年后按实际天数 / 365 年化。</div>') + "</div>";
+}
+function statementsPanel(statements) {
+  const names = { income: "利润表", balance: "资产负债表", cashflow: "现金流量表" };
+  const cell = (f) => {
+    if (!f) return '<td class="num">—</td>';
+    const title = [f.value, f.filed, f.form, f.accession, f.tag].filter(Boolean).join(" · ");
+    return `<td class="num" title="${escape(title)}">${escape(f.value)}<small>${link(f.source_url, f.filed)}</small></td>`;
+  };
+  let html = "";
+  for (const [mode, label] of [["annual","年度"], ["quarter","单季"], ["instant","全部时点"]]) {
+    const { periods, sheets } = statements[mode];
+    if (!periods.length) continue;
+    for (const [key, name] of Object.entries(names)) {
+      if (!sheets[key]) continue;
+      const dates = periods.map((p) => (key === "balance" ? "" : escape(p.start) + " →<br>") + escape(p.end));
+      const rows = sheets[key].map((r) =>
+        `<tr><td>${escape(r.label)}<small>${escape(r.unit)}</small></td>${r.cells.map(cell).join("")}</tr>`,
+      );
+      html += `<details><summary>${label} · ${name}（${dates.length} 期）</summary>${table(["科目", ...dates], rows)}</details>`;
+    }
+  }
+  return html ? '<div class="section-gap">' + panel("三大财报", html, "原值 · 悬停查看披露信息") + "</div>" : "";
+}
 function renderOverview(p) {
   $("#content").innerHTML =
     heading(
@@ -273,6 +321,7 @@ function renderOverview(p) {
       ) +
         `<div class="metric-note">净外部资金流：${money(p.net_external_flows)} · 入金不计入投资收益。</div>`,
     )}${panel("数据质量与核算", `<div class="panel-body"><p class="${p.complete ? "positive" : "negative"}">${p.complete ? "● 必要估值数据齐全" : "● 估值不完整，汇总已隐藏"}</p>${p.warnings.length ? `<ul class="warning-list">${p.warnings.map((w) => `<li>${escape(w)}</li>`).join("")}</ul>` : '<p class="help">当前没有报价或汇率缺失提醒。</p>'}<p class="help">完整性指已导入数据的计算条件；请通过经纪商报表核验历史是否完整。</p><p class="help">近似收益指数最大回撤：${pct(p.max_drawdown)}</p></div>`)}</div>`;
+  $("#content").insertAdjacentHTML("beforeend", performancePanel(p.performance));
   drawLine(
     "nav-chart",
     p.curve.map((x) => ({ date: x.date, value: x.return_index })),
@@ -287,7 +336,7 @@ function renderRisk(p) {
       "先看敞口与损失情景，再看策略贡献。",
       `<span class="badge">CASH EQUITIES</span>`,
     ) +
-    `<div class="grid stats">${stat("近似收益指数最大回撤", pct(p.max_drawdown), "仅基于已导入历史")}${stat("累计已实现盈亏", money(p.realized_base), "策略内 FIFO · 已包含成交费用", sign(p.realized_base))}${stat("累计未实现盈亏", money(p.unrealized_base), "历史成本汇率与当前估值汇率", sign(p.unrealized_base))}${stat("经纪商保证金", "—", "未接入 · 内部情景不代表经纪商要求")}</div>${panel(
+    `<div class="grid stats">${stat("近似收益指数最大回撤", pct(p.max_drawdown), "仅基于已导入历史")}${stat("累计已实现盈亏", money(p.realized_base), "策略内 FIFO · 已包含成交费用", sign(p.realized_base))}${stat("累计未实现盈亏", money(p.unrealized_base), "历史成本汇率与当前估值汇率", sign(p.unrealized_base))}${stat("经纪商保证金", "—", "请在保证金监控中读取券商报告")}</div>${panel(
       "策略归因",
       table(
         [
@@ -308,9 +357,14 @@ function renderRisk(p) {
       "经纪商快照对账",
       table(
         ["日期", "账户", "检查项", "差异", "状态"],
-        p.reconciliation.map((r) => {
-          let n = r.cash_difference ?? r.quantity_difference;
-          return `<tr><td>${escape(r.date)}</td><td>${escape(r.account)}</td><td>${r.cash_difference != null ? "现金 " + escape(r.currency) : "持仓 " + escape(r.instrument)}</td><td class="num">${fmt(n, 6)}</td><td class="${Math.abs(n) < 0.000001 ? "check-pass" : "check-fail"}">${Math.abs(n) < 0.000001 ? "一致" : "需检查历史 / 公司行动"}</td></tr>`;
+        p.reconciliation.flatMap((r) => {
+          const lines = [
+            [r.cash_difference, "现金 " + escape(r.currency)],
+            [r.quantity_difference, "持仓 " + escape(r.instrument)],
+          ];
+          return lines.filter(([n]) => n != null).map(([n, item]) =>
+            `<tr><td>${escape(r.date)}</td><td>${escape(r.account)}</td><td>${item}</td><td class="num">${fmt(n, 6)}</td><td class="${n === 0 ? "check-pass" : "check-fail"}">${n === 0 ? "一致" : "需核对历史或公司行动"}</td></tr>`,
+          );
         }),
       ) +
         `<div class="metric-note">仅显示与分析日期相同的快照。没有快照时，不代表已通过对账。</div>`,
@@ -348,6 +402,7 @@ async function renderResearch(r, g) {
           )
         : '<div class="empty">尚无经授权导入的一致预期。自建预测保存在估值工作台，不会冒充市场共识。</div>',
     )}</div>`;
+  $("#peers").insertAdjacentHTML("beforebegin", statementsPanel(r.statements));
   drawCandles(r.bars);
   try {
     const peers = await api(`/api/peers?${qs()}`);
@@ -478,15 +533,28 @@ function renderData(d) {
             `<tr><td>${escape(r.created_at)}</td><td class="num">${r.inserted}</td><td class="num">${r.duplicates}</td></tr>`,
         ),
       ),
-    )}${panel("能力与数据覆盖", `<div class="panel-body"><p class="help">● 已实现：本地账本、策略内 FIFO、拆股、汇率估值、对账、财务版本、用户 FCFF 估值、线性股票压力测试。</p><p class="help">○ 全球一致预期：支持带来源的导入，无内置完整免费数据源。</p><p class="help">● IBKR 数据查询：已接入 Client Portal Gateway 的搜索、行情与日线预览；账户账本仍通过 Flex 导入。</p><p class="help">○ 衍生品、经纪商保证金、自动全球财报标准化：后续阶段。</p><p class="help">代码开源不自动授权第三方数据再分发。演示数据为合成资料。</p>${Object.values(d.counts).every((n) => !n) ? '<button id="load-demo">加载合成演示数据</button>' : ""}</div>`)}</div>`;
+    )}${panel("能力与数据覆盖", `<div class="panel-body"><p class="help">● 已实现：本地账本、策略内 FIFO、拆股、汇率估值、对账、财务版本、用户 FCFF 估值、线性股票压力测试。</p><p class="help">○ 全球一致预期：支持带来源的导入，无内置完整免费数据源。</p><p class="help">● IBKR 数据查询：已接入 Client Portal Gateway 的搜索、行情与日线预览；账户账本仍通过 Flex 导入。</p><p class="help">● 衍生品提供独立假设情景，保证金展示券商报告。全球财报自动标准化仍待扩展。</p><p class="help">代码开源不自动授权第三方数据再分发。演示数据为合成资料。</p>${d.environment === "demo" && Object.values(d.counts).every((n) => !n) ? '<button id="load-demo">加载合成演示数据</button>' : ""}</div>`)}</div>`;
 }
 function ibkrPanel(settings) {
   ibkrEpoch++;
   ibkrSelected = null;
   return panel(
     "IBKR 数据连接",
-    `<div class="panel-body"><p class="help">本设备独立网关 · ${escape(settings.device)} · ${settings.configured ? "已配置" : "尚未配置，需在本机重新设置并登录"}。网关不可迁移或跨设备复用。个人账户使用 Client Portal Gateway 浏览器登录与双重验证，无通用 API Key。仅查询标的与数据。${link("https://www.interactivebrokers.com/docs/web-api/v1/endpoints/introduction", "官方连接说明 ↗")}</p><div class="grid equal-col"><div><form id="ibkr-settings-form" class="form-grid"><label>本机 Gateway 端口<input name="port" type="number" min="1024" max="65535" value="${escape(settings.port)}" required></label><label class="wide">网关公开 CA 证书 · PEM<textarea name="ca_pem" rows="3" placeholder="-----BEGIN CERTIFICATE-----"></textarea></label><div class="wide"><p class="help">连接固定为 https://localhost。留空使用系统信任；当前${settings.custom_ca ? "已配置自定义证书，留空重新保存将清除" : "使用系统证书"}。不关闭 TLS 校验，不填写账户密码或私钥。</p><button>保存连接设置</button></div></form><div class="actions section-gap">${settings.login_url ? `<a class="gateway-login" id="ibkr-login" href="${escape(settings.login_url)}" target="_blank" rel="noopener noreferrer">打开网关登录 ↗</a>` : `<span class="accent">隔离环境：禁止打开真实登录</span>`}<button id="ibkr-logout">登出网关</button><button id="ibkr-status">检测登录状态</button><button id="ibkr-connect-market">连接行情会话（不抢占）</button><button id="ibkr-prepare" disabled>准备行情</button></div><p id="ibkr-status-result" class="help" role="status" aria-live="polite">尚未检测。请先启动网关，并在其浏览器页面登录。</p></div><div><form id="ibkr-search-form" class="form-grid"><label>搜索内容<input name="query" placeholder="AAPL / Apple" maxlength="80" required></label><label>搜索方式<select name="mode"><option value="symbol">证券代码</option><option value="name">公司名称</option></select></label><div class="wide"><button class="primary">搜索 IBKR 标的</button></div></form><p class="help">确认 conid 和市场后选择标的。债券发行人分组（conid=-1）暂不支持，已从可选合约省略。查询预览独立于现有账本，不会写入持仓或覆盖日终估值。权限缺失时显示空值。</p><div id="ibkr-search-result"></div></div></div><div id="ibkr-selected" class="section-gap"></div><div id="ibkr-data-result"></div></div>`,
+    `<div class="panel-body"><p class="help">本设备独立网关 · ${escape(settings.device)} · ${settings.configured ? "已配置" : "尚未配置，需在本机重新设置并登录"}。网关不可迁移或跨设备复用。个人账户使用 Client Portal Gateway 浏览器登录与双重验证，无通用 API Key。仅查询标的与数据。${link("https://www.interactivebrokers.com/docs/web-api/v1/endpoints/introduction", "官方连接说明 ↗")}</p><div class="grid equal-col"><div><form id="ibkr-settings-form" class="form-grid"><label>本机 Gateway 端口<input name="port" type="number" min="1024" max="65535" value="${escape(settings.port)}" required></label><label class="wide">网关公开 CA 证书 · PEM<textarea name="ca_pem" rows="3" placeholder="-----BEGIN CERTIFICATE-----"></textarea></label><div class="wide"><p class="help">连接固定为 https://localhost。留空使用系统信任；当前${settings.custom_ca ? "已配置自定义证书，留空重新保存将清除" : "使用系统证书"}。不关闭 TLS 校验，不填写账户密码或私钥。</p><button>保存连接设置</button></div></form><div class="actions section-gap">${settings.login_url ? `<a class="gateway-login" id="ibkr-login" href="${escape(settings.login_url)}" target="_blank" rel="noopener noreferrer">打开网关登录 ↗</a>` : `<span class="accent">隔离环境：禁止打开真实登录</span>`}<button id="ibkr-logout">登出网关</button><button id="ibkr-status">检测登录状态</button><button id="ibkr-connect-market">连接行情会话（不抢占）</button><button id="ibkr-prepare" disabled>准备行情</button></div><p id="ibkr-status-result" class="help" role="status" aria-live="polite">尚未检测。请先启动网关，并在其浏览器页面登录。</p></div><div><form id="ibkr-search-form" class="form-grid"><label>搜索内容<input name="query" placeholder="AAPL / Apple" maxlength="80" required></label><label>搜索方式<select name="mode"><option value="symbol">证券代码</option><option value="name">公司名称</option></select></label><div class="wide"><button class="primary" id="search-contract" disabled>搜索 IBKR 标的</button></div></form><p class="help">确认 conid 和市场后选择标的。债券发行人分组（conid=-1）暂不支持，已从可选合约省略。查询预览独立于现有账本，不会写入持仓或覆盖日终估值。权限缺失时显示空值。</p><div id="ibkr-search-result"></div></div></div><div id="ibkr-selected" class="section-gap"></div><div id="ibkr-data-result"></div></div>`,
   );
+}
+function setMarketReady(ready) {
+  ibkrReady = !!ready && !ibkrLoggingOut;
+  if (!ibkrReady) {
+    ibkrSelected = null;
+    ibkrQuery++;
+    for (const id of ["ibkr-search-result", "ibkr-selected", "ibkr-data-result"])
+      $("#" + id)?.replaceChildren();
+  }
+  for (const id of ["search-contract", "ibkr-prepare", "ibkr-snapshot", "ibkr-history"]) {
+    const button = $("#" + id);
+    if (button) button.disabled = !ibkrReady;
+  }
 }
 const gatewayMonitor = createGatewayMonitor({
   post,
@@ -495,12 +563,7 @@ const gatewayMonitor = createGatewayMonitor({
   display: (m) => {
     const el = $("#ibkr-status-result");
     if (!el) return;
-    if (m.market_authenticated !== undefined) {
-      for (const id of ["ibkr-prepare", "ibkr-snapshot", "ibkr-history"]) {
-        const button = $("#" + id);
-        if (button) button.disabled = !m.market_authenticated || ibkrLoggingOut;
-      }
-    }
+    if (m.market_authenticated !== undefined) setMarketReady(m.market_authenticated);
     el.dataset.state = m.kind;
     el.textContent =
       m.text +
@@ -523,6 +586,8 @@ document.addEventListener("visibilitychange", () => {
 });
 let ibkrSelected = null,
   ibkrEpoch = 0,
+  ibkrQuery = 0,
+  ibkrReady = false,
   ibkrLoggingOut = false;
 function showIbkrSnapshot(r) {
   const update =
@@ -547,11 +612,16 @@ $("#content").addEventListener("click", async (e) => {
   if (!button.id.startsWith("ibkr-") && !button.dataset.ibkrConid) return;
   if (ibkrLoggingOut) return;
   const epoch = ibkrEpoch;
+  const needsMarket = !!button.dataset.ibkrConid ||
+    ["ibkr-prepare","ibkr-snapshot","ibkr-history"].includes(button.id);
+  if (needsMarket && !ibkrReady) return;
+  const ticket = needsMarket ? ++ibkrQuery : ibkrQuery;
   button.disabled = true;
   try {
     if (button.id === "ibkr-logout") {
       gatewayMonitor.stop();
       ibkrLoggingOut = true;
+      setMarketReady(false);
       ibkrEpoch++;
       ibkrSelected = null;
       for (const id of [
@@ -562,10 +632,12 @@ $("#content").addEventListener("click", async (e) => {
         $("#" + id).innerHTML = "";
       try {
         await post("/api/ibkr/logout", {});
+        if (!button.isConnected) return;
         $("#ibkr-status-result").textContent =
           "网关已确认登出。连接配置和研究数据保留，需要重新登录。";
         toast("已登出 IBKR 网关");
       } catch (err) {
+        if (!button.isConnected) return;
         $("#ibkr-status-result").textContent =
           "本地查询缓存已清除，但网关登出未确认，请在官方网关核对会话。";
         throw err;
@@ -576,6 +648,7 @@ $("#content").addEventListener("click", async (e) => {
     }
     if (button.id === "ibkr-connect-market") {
       gatewayMonitor.stop();
+      setMarketReady(false);
       await post("/api/ibkr/connect-market", {});
       if (epoch === ibkrEpoch && button.isConnected)
         gatewayMonitor.start(
@@ -584,13 +657,17 @@ $("#content").addEventListener("click", async (e) => {
     }
     if (button.id === "ibkr-prepare") {
       await post("/api/ibkr/prepare", {});
+      if (epoch !== ibkrEpoch || ticket !== ibkrQuery) return;
       $("#ibkr-status-result").textContent =
         "行情准备完成。首次快照可能只返回预热信息，请稍后手动刷新。";
     }
     if (button.dataset.ibkrConid) {
       const chosen = button.dataset.ibkrConid;
+      ibkrSelected = null;
+      $("#ibkr-selected").replaceChildren();
+      $("#ibkr-data-result").replaceChildren();
       const r = await post("/api/ibkr/detail", { conid: chosen });
-      if (epoch !== ibkrEpoch) return;
+      if (epoch !== ibkrEpoch || ticket !== ibkrQuery) return;
       ibkrSelected = chosen;
       $("#ibkr-selected").innerHTML = panel(
         "已选合约",
@@ -600,12 +677,12 @@ $("#content").addEventListener("click", async (e) => {
     }
     if (button.id === "ibkr-snapshot") {
       const r = await post("/api/ibkr/snapshot", { conid: ibkrSelected });
-      if (epoch !== ibkrEpoch) return;
+      if (epoch !== ibkrEpoch || ticket !== ibkrQuery) return;
       showIbkrSnapshot(r);
     }
     if (button.id === "ibkr-history") {
       const r = await post("/api/ibkr/history", { conid: ibkrSelected });
-      if (epoch !== ibkrEpoch) return;
+      if (epoch !== ibkrEpoch || ticket !== ibkrQuery) return;
       $("#ibkr-data-result").innerHTML =
         panel(
           "近月历史日线",
@@ -634,7 +711,7 @@ $("#content").addEventListener("click", async (e) => {
         if (el) el.innerHTML = "";
       }
     }
-    if (button.isConnected) button.disabled = false;
+    if (button.isConnected) button.disabled = needsMarket && !ibkrReady;
   }
 });
 function drawLine(id, points, currency = false) {
@@ -896,6 +973,7 @@ document.addEventListener("submit", async (e) => {
     const v = Object.fromEntries(new FormData(f));
     if (f.id === "ibkr-settings-form") {
       gatewayMonitor.stop();
+      setMarketReady(false);
       await post("/api/ibkr/settings", {
         port: Number(v.port),
         ca_pem: v.ca_pem.trim(),
@@ -905,12 +983,16 @@ document.addEventListener("submit", async (e) => {
     }
     if (f.id === "ibkr-search-form") {
       if (ibkrLoggingOut) throw new Error("正在登出，请稍候");
-      const epoch = ibkrEpoch;
+      if (!ibkrReady) throw new Error("请先确认行情和账户已就绪");
+      const epoch = ibkrEpoch, ticket = ++ibkrQuery;
+      ibkrSelected = null;
+      for (const id of ["ibkr-search-result", "ibkr-selected", "ibkr-data-result"])
+        $("#" + id)?.replaceChildren();
       const rows = await post("/api/ibkr/search", {
         query: v.query,
         by_name: v.mode === "name",
       });
-      if (epoch !== ibkrEpoch) return;
+      if (epoch !== ibkrEpoch || ticket !== ibkrQuery) return;
       $("#ibkr-search-result").innerHTML = table(
         ["标的 / 市场", "类型", "Conid", ""],
         rows.map(
@@ -941,34 +1023,19 @@ document.addEventListener("submit", async (e) => {
       ])
         a[k] = Number(a[k]);
       for (const k of ["growth", "wacc", "terminal_growth"]) a[k] /= 100;
-      const r = await post("/api/dcf", a);
+      const rev = generation;
+      const { base: r, growth: gs, rows } = await post("/api/dcf/sensitivity", a);
+      if (rev !== generation || !f.isConnected) return;
       lastDCF = r;
       $("#dcf-result").innerHTML =
         `<div class="eyebrow">INTRINSIC VALUE / ${escape(r.currency)}</div><div class="result-number">${fmt(r.per_share)}</div><p class="sub">每股估值 · 基于你的假设</p><div class="section-gap"><div class="exposure-row"><span>企业价值</span><strong>${compact(r.enterprise_value)}</strong></div><div class="exposure-row"><span>股权价值</span><strong>${compact(r.equity_value)}</strong></div><div class="exposure-row"><span>终值现值占比</span><strong>${pct(r.terminal_share)}</strong></div></div><p class="help">终值占比较高时，结果对折现率和永续增长假设尤其敏感。</p><input id="valuation-title" placeholder="版本名称，如：基准情景 2026Q3" maxlength="150" aria-label="估值版本名称"><button id="save-valuation" class="section-gap">保存估值版本</button>`;
-      const ws = [a.wacc - 0.01, a.wacc, a.wacc + 0.01],
-        gs = [
-          a.terminal_growth - 0.005,
-          a.terminal_growth,
-          a.terminal_growth + 0.005,
-        ];
-      const results = await Promise.all(
-        ws.map((w) =>
-          Promise.all(
-            gs.map((t) =>
-              w > t && w > 0
-                ? post("/api/dcf", { ...a, wacc: w, terminal_growth: t })
-                : Promise.resolve(null),
-            ),
-          ),
-        ),
-      );
       $("#sensitivity").innerHTML = panel(
         "敏感性 · 每股估值",
         table(
           ["WACC / 永续增长", ...gs.map(pct)],
-          ws.map(
-            (w, n) =>
-              `<tr class="sensitivity"><td>${pct(w)}</td>${results[n].map((x, k) => `<td class="${n === 1 && k === 1 ? "center-cell" : ""}">${fmt(x?.per_share)}</td>`).join("")}</tr>`,
+          rows.map(
+            ({ wacc: w, per_share: prices }, n) =>
+              `<tr class="sensitivity"><td>${pct(w)}</td>${prices.map((x, k) => `<td class="${n === 1 && k === 1 ? "center-cell" : ""}">${fmt(x)}</td>`).join("")}</tr>`,
           ),
         ),
       );
@@ -1029,7 +1096,7 @@ document.addEventListener("submit", async (e) => {
   } catch (err) {
     toast(err.message, true);
   } finally {
-    if (button?.isConnected) button.disabled = false;
+    if (button?.isConnected) button.disabled = f.id === "ibkr-search-form" && !ibkrReady;
   }
 });
 $("#asof").value = state.asof;

@@ -1,15 +1,16 @@
 import json,time,urllib.request,urllib.error
 from pathlib import Path
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from isolated_http import open_local, test_session
 p=argparse.ArgumentParser();p.add_argument('--url',required=True);p.add_argument('--fixture-dir',required=True);a=p.parse_args();fixture=Path(a.fixture_dir)
-base=a.url;session=json.load(urllib.request.urlopen(base+'/api/session'))
-assert session.get('environment')=='test','Refusing to modify real user Gateway settings'
+base=a.url;session=test_session(base)
 token=session['token'];checks=[]
 def call(path,body=None,expected=200,token_value=token):
  time.sleep(.3)
  req=urllib.request.Request(base+path,data=json.dumps(body).encode() if body is not None else None,headers={'X-Reach-Token':token_value,'Content-Type':'application/json'})
  try:
-  with urllib.request.urlopen(req,timeout=30) as r:status=r.status;data=json.load(r)
+  with open_local(req,timeout=30) as r:status=r.status;data=json.load(r)
  except urllib.error.HTTPError as e:status=e.code;data=json.loads(e.read()) if e.code!=403 else {}
  assert status==expected,(path,status,data)
  return data
@@ -23,7 +24,21 @@ call('/api/ibkr/settings',{'port':5001},403,token_value='bad');checks.append('wr
 call('/api/ibkr/settings',{'port':5001});call('/api/ibkr/status',{},400);checks.append('untrusted TLS rejected')
 cert=Path(fixture/'mock-cert.pem').read_text();call('/api/ibkr/settings',{'port':5001,'ca_pem':cert})
 s=call('/api/ibkr/status',{});check(s=={'authenticated':True,'competing':False,'connected':True},'status projection excludes hardware/account details')
+Path(fixture/'mock-mode').write_text('slow')
+with ThreadPoolExecutor(max_workers=1) as pool:
+ waiting=pool.submit(call,'/api/ibkr/status',{})
+ try:
+  for _ in range(80):
+   if (fixture/'busy').exists():break
+   time.sleep(.05)
+  check((fixture/'busy').exists() and call('/api/portfolio')['nav']==0 and not waiting.done(),
+        'local portfolio remains readable during a blocked Gateway request')
+ finally:(fixture/'resume').touch()
+ waiting.result()
+Path(fixture/'mock-mode').write_text('emptyaccounts')
 conn=call('/api/ibkr/connection',{});check(conn['sso_valid'] and conn['authenticated'],'dual session verification')
+check(not conn['market_ready'],'existing session without usable accounts is not market ready')
+Path(fixture/'mock-mode').write_text('ok')
 check('PRIVATE-SSO' not in json.dumps(conn) and 'USER_ID' not in conn,'SSO identity excluded')
 Path(fixture/'mock-mode').write_text('readonly');conn=call('/api/ibkr/connection',{});check(conn['sso_valid'] and not conn['authenticated'],'read-only login distinct from brokerage authentication')
 check(call('/api/ibkr/connect-market',{})=={'requested':True,'authenticated':True,'competing':False},'manual market initialization uses fixed non-competing payload')
@@ -48,8 +63,21 @@ margin=call('/api/ibkr/margin',{'account':'TEST_ONLY'});check(margin['status']==
 call('/api/ibkr/margin',{'account':'TEST_ONLY'},400);checks.append('margin pacing enforced')
 call('/api/ibkr/margin',{'account':'../orders'},400);checks.append('margin account path injection rejected')
 Path(fixture/'mock-mode').write_text('pending');check(call('/api/ibkr/snapshot',{'conid':'265598'})['pending'],'preflight empty values explicitly pending')
+Path(fixture/'mock-mode').write_text('invalidaccounts')
+call('/api/ibkr/accounts',{},400)
+check('account list' in call('/api/ibkr/margin',{'account':'PARTIAL'},400)['error'],'failed account refresh does not expose partial list')
+for mode in ('competing','disconnected'):
+ Path(fixture/'mock-mode').write_text(mode)
+ check(not call('/api/ibkr/connection',{})['market_ready'],mode+' blocks readiness')
+ call('/api/ibkr/prepare',{},400)
+ check('prepare' in call('/api/ibkr/snapshot',{'conid':'265598'},400)['error'],mode+' invalidates snapshot preparation')
+Path(fixture/'mock-mode').write_text('nonjson')
+check('PRIVATE' not in call('/api/ibkr/status',{},400)['error'],'malformed broker body stays local')
 Path(fixture/'mock-mode').write_text('loggedout');check(not call('/api/ibkr/status',{})['authenticated'],'logged-out auth state')
 Path(fixture/'mock-mode').write_text('unauthorized');call('/api/ibkr/search',{'query':'AAPL'},400);checks.append('expired session handled')
+login=call('/api/ibkr/connection',{})
+check(login['login_required'] and not login['market_ready'] and login['upstream_status']==401 and
+      login['sso_valid'] is None,'logged-out 401 becomes login prompt without stale SSO')
 Path(fixture/'mock-mode').write_text('quota');call('/api/ibkr/search',{'query':'AAPL'},400);checks.append('quota error handled')
 Path(fixture/'mock-mode').write_text('logoutfail')
 call('/api/ibkr/logout',{},400);checks.append('unconfirmed remote logout reports failure')
